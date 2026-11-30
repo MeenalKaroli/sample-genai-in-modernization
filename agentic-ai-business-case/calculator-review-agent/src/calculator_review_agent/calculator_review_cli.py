@@ -56,7 +56,7 @@ def main():
             system_prompt=SYSTEM_PROMPT,
             mcp_clients=[mcp_client] if mcp_client is not None else None,
             region_name=os.environ.get("AWS_REGION", "us-east-1"),
-            model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            model_id="global.amazon.nova-2-lite-v1:0",
             custom_tools=[analyze_calculator_url],
         )
 
