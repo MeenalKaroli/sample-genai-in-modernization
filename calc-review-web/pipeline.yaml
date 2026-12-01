@@ -1,0 +1,209 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CI/CD for the Calculator Review web tool (CalcReviewWeb stack). Every push to the calc-review-web/ folder of the
+  GitHub repo builds the container image and updates the calc-review-web-v2 Lambda. Deploy once; no more
+  CalcReviewWeb stack updates are needed for code changes.
+
+Parameters:
+  RepoFullName:
+    Type: String
+    Default: MeenalKaroli/sample-genai-in-modernization
+    Description: GitHub owner/repo that holds the app code
+  Branch:
+    Type: String
+    Default: main
+  AppFolder:
+    Type: String
+    Default: calc-review-web
+    Description: Folder in the repo with Dockerfile, app.py, index.html ...
+  FunctionName:
+    Type: String
+    Default: calc-review-web-v2
+  EcrRepoName:
+    Type: String
+    Default: calc-review-web
+  ApiName:
+    Type: String
+    Default: calc-review-web
+
+Resources:
+  GitHubConnection:
+    Type: AWS::CodeStarConnections::Connection
+    Properties:
+      ConnectionName: calc-review-github
+      ProviderType: GitHub
+
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 14
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: "*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepoName}
+              - Effect: Allow
+                Action: [lambda:UpdateFunctionCode, lambda:GetFunction, lambda:GetFunctionConfiguration]
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}
+              - Effect: Allow
+                Action: [apigateway:GET, apigateway:POST]
+                Resource: !Sub arn:aws:apigateway:${AWS::Region}::/apis*
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource: !Sub ${ArtifactBucket.Arn}/*
+
+  DeployProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: calc-review-web-deploy
+      ServiceRole: !GetAtt DeployRole.Arn
+      TimeoutInMinutes: 30
+      Artifacts: { Type: CODEPIPELINE }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: ECR_URI, Value: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepoName}" }
+          - { Name: FUNCTION_NAME, Value: !Ref FunctionName }
+          - { Name: APP_FOLDER, Value: !Ref AppFolder }
+          - { Name: API_NAME, Value: !Ref ApiName }
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            pre_build:
+              commands:
+                - test -f "$APP_FOLDER/Dockerfile" || { echo "No $APP_FOLDER/Dockerfile in the repo"; exit 1; }
+                - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin ${ECR_URI%%/*}
+                - TAG="git-${CODEBUILD_RESOLVED_SOURCE_VERSION:0:8}-$(date +%Y%m%d%H%M)"
+                - echo "Image tag $TAG"
+            build:
+              commands:
+                - mkdir -p ctx && cp -r "$APP_FOLDER"/. ctx/
+                - cp -r agentic-ai-business-case/calculator-review-agent/src/calculator_review_agent ctx/
+                - docker build -t "$ECR_URI:$TAG" ctx
+                - docker push "$ECR_URI:$TAG"
+            post_build:
+              commands:
+                - test "$CODEBUILD_BUILD_SUCCEEDING" = "1"
+                - aws lambda update-function-code --function-name "$FUNCTION_NAME" --image-uri "$ECR_URI:$TAG" --query LastUpdateStatus
+                - aws lambda wait function-updated-v2 --function-name "$FUNCTION_NAME" || aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+                # one-time: catch-all routes so new app routes never need an infrastructure change
+                - |
+                  API_ID=$(aws apigatewayv2 get-apis --query "Items[?Name=='$API_NAME'].ApiId | [0]" --output text)
+                  ROUTES=$(aws apigatewayv2 get-routes --api-id "$API_ID" --query "Items[].RouteKey" --output text)
+                  REF=$(aws apigatewayv2 get-routes --api-id "$API_ID" --query "Items[?RouteKey=='POST /upload-url'] | [0]" --output json)
+                  TARGET=$(echo "$REF" | python3 -c "import sys,json;print(json.load(sys.stdin)['Target'])")
+                  AUTH=$(echo "$REF" | python3 -c "import sys,json;print(json.load(sys.stdin)['AuthorizerId'])")
+                  for RK in "POST /{proxy+}" "GET /{proxy+}"; do
+                    if ! printf '%s\n' "$ROUTES" | tr '\t' '\n' | grep -qxF "$RK"; then
+                      aws apigatewayv2 create-route --api-id "$API_ID" --route-key "$RK" --target "$TARGET" \
+                        --authorization-type JWT --authorizer-id "$AUTH" --query RouteKey --output text
+                    fi
+                  done
+                - echo "Deployed $ECR_URI:$TAG to $FUNCTION_NAME"
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codepipeline.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [codestar-connections:UseConnection, codeconnections:UseConnection]
+                Resource: !Ref GitHubConnection
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning]
+                Resource: [!GetAtt ArtifactBucket.Arn, !Sub "${ArtifactBucket.Arn}/*"]
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !GetAtt DeployProject.Arn
+
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: calc-review-web-pipeline
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore: { Type: S3, Location: !Ref ArtifactBucket }
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: GitHub
+            Push:
+              - Branches: { Includes: [!Ref Branch] }
+                FilePaths: { Includes: [!Sub "${AppFolder}/**"] }
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
+              Configuration:
+                ConnectionArn: !Ref GitHubConnection
+                FullRepositoryId: !Ref RepoFullName
+                BranchName: !Ref Branch
+                OutputArtifactFormat: CODE_ZIP
+                DetectChanges: true
+              OutputArtifacts: [{ Name: Src }]
+        - Name: BuildAndDeploy
+          Actions:
+            - Name: BuildImageUpdateLambda
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              Configuration: { ProjectName: !Ref DeployProject }
+              InputArtifacts: [{ Name: Src }]
+
+Outputs:
+  ConnectionToApprove:
+    Description: Open Developer Tools > Settings > Connections, select this connection and click "Update pending connection"
+    Value: !Ref GitHubConnection
+  PipelineUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/calc-review-web-pipeline/view

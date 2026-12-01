@@ -1,0 +1,384 @@
+"""Calculator Review web app (Lambda behind API Gateway HTTP API + Cognito JWT).
+
+Routes:
+  GET  /             -> login + review page (public HTML, no secrets)
+  POST /review       -> start a review job (JWT required), returns {"job": id}
+  GET  /review/{id}  -> job status / report (JWT required)
+The heavy work runs in an async self-invocation (event {"worker": true, ...}).
+"""
+import base64
+import json
+import logging
+import os
+import time
+import uuid
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+from calculator_review_agent.core.analyzer import CalcReviewAnalyzer
+import sizing
+import ai_sizing
+import chat
+import digest
+import mapper
+import calc_estimator
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+HERE = Path(__file__).parent
+BUCKET = os.environ["JOBS_BUCKET"]
+MODEL_ID = os.environ.get("MODEL_ID", "global.amazon.nova-2-lite-v1:0")
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "10000"))
+
+s3 = boto3.client("s3", config=Config(signature_version="s3v4"),
+                  endpoint_url=f"https://s3.{os.environ.get('AWS_REGION', 'us-east-1')}.amazonaws.com")
+lam = boto3.client("lambda")
+bedrock = boto3.client("bedrock-runtime", region_name="us-east-1")
+
+PROMPT = (HERE / "calculator_review_agent" / "prompts" / "system_prompt.md").read_text()
+HTML = (HERE / "index.html").read_text()
+
+TOOL = {
+    "toolSpec": {
+        "name": "analyze_calculator_url",
+        "description": (
+            "Fetch and analyze an AWS Pricing Calculator URL (ESC or non-ESC). Returns per-service costs, "
+            "MAP-qualified MRR, data transfer exclusions, Savings Plan / RI / EBS / Graviton optimizations, "
+            "modernization pathways and validation."
+        ),
+        "inputSchema": {
+            "json": {
+                "type": "object",
+                "properties": {"calculator_url": {"type": "string", "description": "AWS Pricing Calculator share link"}},
+                "required": ["calculator_url"],
+            }
+        },
+    }
+}
+
+
+def _resp(code, body, ctype="application/json"):
+    return {
+        "statusCode": code,
+        "headers": {"Content-Type": ctype, "Cache-Control": "no-store"},
+        "body": body if isinstance(body, str) else json.dumps(body),
+    }
+
+
+def _put_job(job, data):
+    s3.put_object(
+        Bucket=BUCKET,
+        Key=f"jobs/{job}.json",
+        Body=json.dumps(data).encode(),
+        ContentType="application/json",
+    )
+
+
+def run_review(url):
+    """Agent loop: model decides to call the analyzer tool, then writes the 3-tab report."""
+    messages = [{"role": "user", "content": [{"text": f"Review this AWS Pricing Calculator estimate: {url}"}]}]
+    for _ in range(6):
+        r = bedrock.converse(
+            modelId=MODEL_ID,
+            system=[{"text": PROMPT}],
+            messages=messages,
+            toolConfig={"tools": [TOOL]},
+            inferenceConfig={"maxTokens": MAX_TOKENS, "temperature": 0.2},
+        )
+        msg = r["output"]["message"]
+        messages.append(msg)
+        if r.get("stopReason") == "tool_use":
+            results = []
+            for block in msg["content"]:
+                tu = block.get("toolUse")
+                if not tu:
+                    continue
+                target = (tu.get("input") or {}).get("calculator_url") or url
+                try:
+                    out = CalcReviewAnalyzer().analyze_url(target)
+                    results.append({"toolResult": {"toolUseId": tu["toolUseId"],
+                                                   "content": [{"text": json.dumps(out, default=str)}]}})
+                except Exception as e:  # report tool errors back to the model
+                    logger.exception("analyzer failed")
+                    results.append({"toolResult": {"toolUseId": tu["toolUseId"],
+                                                   "content": [{"text": f"Error: {e}"}], "status": "error"}})
+            messages.append({"role": "user", "content": results})
+            continue
+        text = "\n".join(b["text"] for b in msg["content"] if "text" in b).strip()
+        if r.get("stopReason") == "max_tokens":
+            text += "\n\n_(Report truncated: model output limit reached.)_"
+        return text or "_The model returned an empty response. Please try again._"
+    return "_Stopped: the model made too many tool calls._"
+
+
+def _estimate_worker(event):
+    job = event["job"]
+    started = event.get("started", int(time.time()))
+    answers = event.get("answers") or {}
+    key = event.get("key") or ""
+    req = str(answers.get("requirements") or "").strip()
+    if not key:                                   # typed requirement only -> AI mapping path
+        if not req:
+            raise ValueError("No inventory file and no requirement description to estimate from.")
+        d = {"kind": "prompt", "currency": "",
+             "summary": "Source: requirement described in chat.",
+             "detail": "Source: requirement described in chat (no file). Quantities below are the agreed target "
+                       "requirement; size AWS services directly from them.\n\n" + req[:20000]}
+        return _generic_worker(job, started, answers, d, event)
+    filename = key.rsplit("/", 1)[-1]
+    _put_job(job, {"status": "running", "stage": "Reading inventory", "started": started})
+    data = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+    d = digest.build_digest(data, filename)
+    if req and d["kind"] == "server_inventory":
+        answers = {**answers, "notes": (str(answers.get("notes") or "") + "\nAdditional typed requirement: " + req)[:4000]}
+    if d["kind"] != "server_inventory" or req:
+        if d["kind"] == "server_inventory":      # file + extra typed items: map everything together
+            kind, servers = sizing.parse_inventory(data, filename)
+            d = {"kind": "server_inventory+prompt", "currency": "",
+                 "summary": f"Source: server inventory ({filename}) plus requirement described in chat.",
+                 "detail": chat.inventory_summary(kind, servers, filename) + "\n\nServers (name | env | OS | vCPU | RAM GB | "
+                           "used GB | CPU% | Mem%):\n" + "\n".join(
+                               f"{x['name'][:40]} | {x['env']} | {(x.get('os_text') or x['os'])[:30]} | {x['vcpu']} | "
+                               f"{round(x['mem_gib'])} | {round(x['storage_gib_used'])} | "
+                               f"{'-' if x.get('cpu_util') is None else round(x['cpu_util'] * 100)} | "
+                               f"{'-' if x.get('mem_util') is None else round(x['mem_util'] * 100)}"
+                               for x in servers if not x['template'] and (x['powered_on'] or answers.get('include_powered_off')))[:40000]
+                           + "\n\nAdditional requirement described in chat:\n" + req}
+        else:
+            d = {**d, "detail": d["detail"] + "\n\nAdditional requirement described in chat:\n" + req}
+        return _generic_worker(job, started, answers, d, event)
+    kind, servers = sizing.parse_inventory(data, filename)
+    a = sizing.merge_answers(answers)
+    elig, skipped = sizing.eligible_servers(servers, a)
+    if not elig:
+        raise ValueError(f"No servers to size ({len(servers)} found, {skipped} skipped as templates/powered off). "
+                         "Tick 'Include powered-off servers' or check the file.")
+    picks, ai_log = {}, []
+    if a["engine"] == "ai":
+        _put_job(job, {"status": "running", "stage": f"AI is sizing {len(elig)} servers", "started": started})
+        catalog = sizing.instance_catalog(a["generation"], a["burstable_nonprod"])
+        picks, ai_log = ai_sizing.ai_size(bedrock, MODEL_ID, elig, a, catalog)
+    rows, skipped, a = sizing.size_servers(servers, answers, picks)
+    groups = sizing.group_rows(rows)
+    table = sizing.sizing_markdown(groups, rows, skipped, kind, a)
+    _put_job(job, {"status": "running", "stage": f"Creating calculator estimate ({len(rows)} servers, {len(groups)} groups)",
+                   "started": started, "sizing": table})
+    alt_gen = "6i" if a["generation"] != "6i" else "5"
+    attempts = [("full", sizing.build_services(groups, a)),
+                (f"{alt_gen} instances", sizing.build_services(groups, a, generation_override=alt_gen)),
+                ("EC2 only", sizing.build_services(groups, a, generation_override=alt_gen, include_extras=False))]
+    est = calc_estimator.create_estimate(attempts, a["estimate_name"][:80] or "Migration estimate", bedrock, MODEL_ID)
+    if not est.get("url"):
+        raise ValueError("Could not create the calculator estimate: " + (est.get("error") or "unknown error"))
+    url = est["url"]
+    if est.get("dropped"):
+        table += "\n\n**Could not be added to the calculator (add manually):** " + ", ".join(map(str, est["dropped"]))
+    _put_job(job, {"status": "running", "stage": "Reviewing the new estimate", "started": started,
+                   "sizing": table, "calculator_url": url})
+    report = run_review(url)
+    _put_job(job, {"status": "done", "url": url, "calculator_url": url, "sizing": table, "build_log": ai_log + (est.get("log") or []),
+                   "user": event.get("user"), "model": MODEL_ID, "started": started,
+                   "finished": int(time.time()), "report": report})
+
+
+def _generic_worker(job, started, answers, d, event):
+    """Cloud bill / usage report / any table: AI maps to AWS, MCP builds the estimate, then review."""
+    a = sizing.merge_answers(answers)
+    notes = str(answers.get("notes") or "")[:4000]
+    answers = {k: v for k, v in answers.items() if k != "requirements"}
+    _put_job(job, {"status": "running", "stage": "AI is mapping the inventory to AWS services", "started": started})
+    p = mapper.plan(bedrock, MODEL_ID, d["detail"], {k: v for k, v in answers.items() if k != "notes"}, notes)
+    services, pending = mapper.to_services(p, a["region"])
+    table = mapper.mapping_markdown(p, d["summary"], d.get("currency"))
+    _put_job(job, {"status": "running", "started": started, "sizing": table,
+                   "stage": f"Creating calculator estimate ({len(services)} core + {len(pending)} other services)"})
+    est = calc_estimator.create_estimate_generic(services, pending, a["estimate_name"][:80] or "Migration estimate",
+                                                 bedrock, MODEL_ID)
+    if not est.get("url"):
+        raise ValueError("Could not create the calculator estimate: " + (est.get("error") or "unknown error"))
+    if est.get("dropped"):
+        table += "\n\n**Could not be added to the calculator (add manually):** " + ", ".join(map(str, est["dropped"]))
+    if pending and not est.get("added_pending"):
+        names = ", ".join(f"{i.get('kind')} ({i.get('description')})" for i in pending)
+        table += f"\n\n**Not added to the calculator automatically (add manually):** {names}"
+    url = est["url"]
+    _put_job(job, {"status": "running", "stage": "Reviewing the new estimate", "started": started,
+                   "sizing": table, "calculator_url": url})
+    report = run_review(url)
+    _put_job(job, {"status": "done", "url": url, "calculator_url": url, "sizing": table, "build_log": est.get("log"),
+                   "user": event.get("user"), "model": MODEL_ID, "started": started,
+                   "finished": int(time.time()), "report": report})
+
+
+def _worker(event):
+    job = event["job"]
+    started = event.get("started", int(time.time()))
+    if event.get("kind") == "estimate":
+        try:
+            _estimate_worker(event)
+        except Exception as e:
+            logger.exception("estimate failed")
+            _put_job(job, {"status": "error", "started": started, "error": str(e)[:3000]})
+        return
+    try:
+        report = run_review(event["url"])
+        _put_job(job, {"status": "done", "url": event["url"], "user": event.get("user"), "model": MODEL_ID,
+                       "started": started, "finished": int(time.time()), "report": report})
+    except Exception as e:
+        logger.exception("review failed")
+        _put_job(job, {"status": "error", "url": event["url"], "started": started, "error": str(e)[:2000]})
+
+
+def _json_body(event):
+    raw = event.get("body") or "{}"
+    if event.get("isBase64Encoded"):
+        raw = base64.b64decode(raw).decode()
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {}
+
+
+def _start_estimate_job(context, key, answers, claims):
+    job = uuid.uuid4().hex
+    now = int(time.time())
+    _put_job(job, {"status": "running", "stage": "Queued", "started": now})
+    lam.invoke(FunctionName=context.function_name, InvocationType="Event",
+               Payload=json.dumps({"worker": True, "kind": "estimate", "job": job, "key": key,
+                                   "answers": answers or {}, "user": claims.get("email"), "started": now}).encode())
+    return job
+
+
+def _start_review_job(context, url, claims):
+    job = uuid.uuid4().hex
+    now = int(time.time())
+    _put_job(job, {"status": "running", "url": url, "started": now})
+    lam.invoke(FunctionName=context.function_name, InvocationType="Event",
+               Payload=json.dumps({"worker": True, "job": job, "url": url,
+                                   "user": claims.get("email"), "started": now}).encode())
+    return job
+
+
+def _summary_for(key):
+    if key in chat._CACHE:
+        return chat._CACHE[key]
+    data = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+    filename = key.rsplit("/", 1)[-1]
+    try:
+        d = digest.build_digest(data, filename)
+        if d["kind"] == "server_inventory":
+            kind, servers = sizing.parse_inventory(data, filename)
+            text = "INVENTORY TYPE: server inventory (RVTools / server list)\n" + chat.inventory_summary(kind, servers, filename)
+        else:
+            label = "cloud bill / cost or usage export" if d["kind"] == "billing" else "other table"
+            text = f"INVENTORY TYPE: {label}\n" + "\n".join(d["detail"].splitlines()[:90])[:14000]
+    except Exception as e:
+        text = (f"File: {filename}. Could not read it: {e}. Ask the user to upload an .xlsx or .csv "
+                "(RVTools, server list, cloud bill or usage report).")
+    chat._CACHE[key] = text
+    return text
+
+
+def handler(event, context):
+    if event.get("worker"):
+        _worker(event)
+        return {"ok": True}
+
+    route = event.get("routeKey", "")
+    claims = (event.get("requestContext", {}).get("authorizer", {}) or {}).get("jwt", {}).get("claims", {})
+
+    if route == "GET /":
+        page = (HTML.replace("__POOL_ID__", os.environ["USER_POOL_ID"])
+                    .replace("__CLIENT_ID__", os.environ["CLIENT_ID"])
+                    .replace("__REGION__", os.environ.get("AWS_REGION", "us-east-1"))
+                    .replace("__MODEL__", MODEL_ID))
+        return _resp(200, page, "text/html; charset=utf-8")
+
+    if route == "POST /review":
+        raw = event.get("body") or "{}"
+        if event.get("isBase64Encoded"):
+            raw = base64.b64decode(raw).decode()
+        try:
+            url = (json.loads(raw).get("url") or "").strip()
+        except ValueError:
+            url = ""
+        if not url.startswith("https://") or "id=" not in url:
+            return _resp(400, {"error": "Paste an AWS Pricing Calculator share link that contains ?id="})
+        job = uuid.uuid4().hex
+        now = int(time.time())
+        _put_job(job, {"status": "running", "url": url, "started": now})
+        lam.invoke(
+            FunctionName=context.function_name,
+            InvocationType="Event",
+            Payload=json.dumps({"worker": True, "job": job, "url": url,
+                                "user": claims.get("email"), "started": now}).encode(),
+        )
+        return _resp(202, {"job": job})
+
+    if route == "POST /upload-url":
+        body = _json_body(event)
+        name = os.path.basename(str(body.get("filename") or "inventory.xlsx"))[:120]
+        if not name.lower().endswith((".xlsx", ".xlsm", ".csv")):
+            return _resp(400, {"error": "Upload an .xlsx or .csv file"})
+        key = f"uploads/{uuid.uuid4().hex}/{name}"
+        url = s3.generate_presigned_url("put_object", Params={"Bucket": BUCKET, "Key": key}, ExpiresIn=900)
+        return _resp(200, {"upload_url": url, "key": key})
+
+    if route == "POST /estimate":
+        body = _json_body(event)
+        key = str(body.get("key") or "")
+        if not key.startswith("uploads/") or ".." in key:
+            return _resp(400, {"error": "Missing or invalid upload key"})
+        job = uuid.uuid4().hex
+        now = int(time.time())
+        _put_job(job, {"status": "running", "stage": "Queued", "started": now})
+        lam.invoke(FunctionName=context.function_name, InvocationType="Event",
+                   Payload=json.dumps({"worker": True, "kind": "estimate", "job": job, "key": key,
+                                       "answers": body.get("answers") or {}, "user": claims.get("email"),
+                                       "started": now}).encode())
+        return _resp(202, {"job": job})
+
+    if route == "POST /chat":
+        body = _json_body(event)
+        key = str(body.get("key") or "")
+        if key and (not key.startswith("uploads/") or ".." in key):
+            return _resp(400, {"error": "Invalid upload key"})
+        history = body.get("messages") or []
+        if not isinstance(history, list):
+            return _resp(400, {"error": "messages must be a list"})
+        summary = _summary_for(key) if key else None
+        out = chat.chat_turn(bedrock, MODEL_ID, history, summary)
+        resp = {"reply": out["reply"]}
+        act = out["action"]
+        if act and act[0] == "estimate":
+            if not key and not str(act[1].get("requirements") or "").strip():
+                resp["reply"] = ("Please describe the workloads (servers, databases, storage, other services) or upload "
+                                 "an inventory file with the paperclip, then I can create the estimate.")
+            else:
+                resp["job"] = _start_estimate_job(context, key, {**act[1], "engine": "ai"}, claims)
+                resp["answers"] = act[1]
+        elif act and act[0] == "review":
+            url = act[1].strip()
+            if url.startswith("https://") and "id=" in url:
+                resp["job"] = _start_review_job(context, url, claims)
+            else:
+                resp["reply"] = "That doesn't look like a calculator share link. It should contain ?id=..."
+        return _resp(200, resp)
+
+    if route == "GET /review/{id}":
+        job = (event.get("pathParameters") or {}).get("id", "")
+        if not job.isalnum() or len(job) > 64:
+            return _resp(400, {"error": "Invalid job id"})
+        try:
+            obj = s3.get_object(Bucket=BUCKET, Key=f"jobs/{job}.json")
+        except ClientError as e:
+            if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                return _resp(404, {"error": "Job not found"})
+            raise
+        return _resp(200, obj["Body"].read().decode())
+
+    return _resp(404, {"error": "Not found"})
