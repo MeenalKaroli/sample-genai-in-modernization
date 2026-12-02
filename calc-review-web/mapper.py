@@ -48,6 +48,15 @@ Rules:
 - Bills: use the MONTHLY figures and the 'monthly avg capacity' column (never period totals). Put each item in the
   AWS region matching its source region column (e.g. Mumbai -> ap-south-1, Americas / US / us-central1 -> us-east-1)
   unless the user chose one region for everything.
+- Map EACH source line to exactly ONE AWS item and never map the same source line or the same database/storage twice.
+  Group the vCPU, RAM and storage lines of one service+region into ONE item (e.g. Cloud SQL vCPU + RAM + storage in
+  Americas -> one rds_mysql item). Different storage classes map once each (Standard -> S3 Standard, Nearline ->
+  S3 Standard-IA, Coldline -> Glacier Instant Retrieval, Archive -> Glacier Deep Archive) - say the class in spec.
+- GCP "Forwarding Rule" hours / 730 = number of forwarding RULES, not load balancers. One ALB serves many rules:
+  use about 1 ALB per 10 forwarding rules (minimum 1 per region) and say so.
+- "Inter Zone" / "Intra Zone" traffic is between availability zones in the same region: data_transfer with
+  transfer_type "intra_region" (not internet egress). "Inter Region" traffic: transfer_type "inter_region".
+  "Internet" / "Download" / "egress to destinations": transfer_type "internet_out". Ingress is free - skip it.
 - Quantities must come from the source data (show the arithmetic in "assumption", e.g. "147,882 core-h / 730 = 203 vCPU
   -> 26 x m7i.2xlarge"). Apply the user's headroom/right-sizing choice. Keep the plan to at most ~30 items by grouping.
 - region = the AWS target region the user chose (unless an item clearly runs in another region, e.g. a US workload).
@@ -71,6 +80,8 @@ ITEM = {
         "storage_gb": {"type": "number"},
         "multi_az": {"type": "boolean"},
         "data_gb_month": {"type": "number", "description": "GB per month (data processed / transferred / ingested)"},
+        "transfer_type": {"type": "string", "enum": ["internet_out", "intra_region", "inter_region"],
+                          "description": "For data_transfer items"},
         "spec": {"type": "string"},
         "source_items": {"type": "string", "description": "Which source lines this replaces"},
         "source_monthly_cost": {"type": "number"},
@@ -172,8 +183,52 @@ def _plan_part(bedrock, model_id, header, lines, answers, notes, part_label, dep
             or [{"item": "requirement", "reason": f"AI could not map ({err})", "source_monthly_cost": 0}]}
 
 
+def _service_chunks(lines, size):
+    """Keep every source service in ONE slice (so one model call owns it), packing small services together."""
+    by_svc = {}
+    for ln in lines:
+        by_svc.setdefault(ln.split("|")[0].strip(), []).append(ln)
+    chunks, cur = [], []
+    for svc_lines in sorted(by_svc.values(), key=len, reverse=True):
+        if cur and len(cur) + len(svc_lines) > size:
+            chunks.append(cur)
+            cur = []
+        cur = cur + svc_lines
+        if len(cur) >= size:
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _slim_header(header):
+    """Header for a slice: period, currency and column help only - no service/region lists, so a slice cannot
+    map services that belong to another slice."""
+    keep = [ln for ln in header.splitlines() if not ln.startswith("- ") and not ln.rstrip().endswith(":")]
+    return "\n".join(keep)
+
+
+def _dedupe(items):
+    """Drop items that repeat the same AWS resource (same kind, region and size) or the same source lines."""
+    seen_sig, seen_src, out = set(), set(), []
+    for i in items:
+        sig = (i.get("kind"), (i.get("region") or "").lower(), str(i.get("instance_type") or "").lower(),
+               round(_n(i.get("count"))), round(_n(i.get("storage_gb"))), round(_n(i.get("data_gb_month"))),
+               (i.get("spec") or "").lower()[:60] if not i.get("instance_type") else "")
+        src = (i.get("kind"), (i.get("source_items") or "").lower().strip()[:120])
+        if sig in seen_sig or (src[1] and src in seen_src):
+            continue
+        seen_sig.add(sig)
+        if src[1]:
+            seen_src.add(src)
+        out.append(i)
+    return out
+
+
 def plan(bedrock, model_id, detail, answers, notes):
-    """Large bills are planned in slices (in parallel) so the model never runs out of output space."""
+    """Large bills are planned in slices (in parallel, one slice per group of source services) so the model never
+    runs out of output space and no source line is mapped twice."""
     from concurrent.futures import ThreadPoolExecutor
     detail = detail[:120000]
     if TABLE_HEADER in detail:
@@ -185,14 +240,16 @@ def plan(bedrock, model_id, detail, answers, notes):
     if len(lines) <= CHUNK:
         p = _plan_part(bedrock, model_id, header, lines, answers, notes, "")
     else:
-        parts = [lines[i:i + CHUNK] for i in range(0, len(lines), CHUNK)]
+        parts = _service_chunks(lines, CHUNK)
+        slim = _slim_header(header)
         labels = [f"part {n + 1} of {len(parts)}" for n in range(len(parts))]
         with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(lambda x: _plan_part(bedrock, model_id, header, x[0], answers, notes, x[1]),
+            results = list(pool.map(lambda x: _plan_part(bedrock, model_id, slim, x[0], answers, notes, x[1]),
                                     zip(parts, labels)))
         p = {"items": [i for r in results for i in r["items"]],
              "excluded": [e for r in results for e in r["excluded"]],
              "assumptions": list(dict.fromkeys(a for r in results for a in r["assumptions"]))}
+    p["items"] = _dedupe(p["items"])
     if not p["items"]:
         raise ValueError("AI mapping produced no AWS services. Please try again, or describe the target services in chat.")
     return p
@@ -261,12 +318,14 @@ def to_services(p, default_region):
                     "regionalNatGatewayCount": str(max(1, int(_n(i.get("count"), 1)))), "regionalNatGatewayAzCount": "2",
                     "regionalNatGatewayDataProcessed": {"value": str(int(_n(i.get("data_gb_month"), 100))), "unit": "gb|month"},
                     "numberOfGateways": "0", "dataProcessedPerNATGateway": {"value": "0", "unit": "gb|month"}}})
-            elif k == "data_transfer":
+            elif k == "data_transfer" and (i.get("transfer_type") or "internet_out") in ("internet_out", "intra_region"):
+                gb = str(int(_n(i.get("data_gb_month"), 0)))
+                intra = (i.get("transfer_type") == "intra_region")
                 services.append({"service": "aWSDataTransfer", "estimateFor": "awsDatatransfer", "group": "Networking", "config": {
                     "region": region, "description": desc, "dataTransfer": {"value": [
                         {"entryType": "INBOUND", "value": "0", "unit": "gb_month", "fromRegion": "External"},
-                        {"entryType": "OUTBOUND", "value": str(int(_n(i.get("data_gb_month"), 0))), "unit": "gb_month", "toRegion": "External"},
-                        {"entryType": "INTRA_REGION", "value": "0", "unit": "gb_month"}]}}})
+                        {"entryType": "OUTBOUND", "value": "0" if intra else gb, "unit": "gb_month", "toRegion": "External"},
+                        {"entryType": "INTRA_REGION", "value": gb if intra else "0", "unit": "gb_month"}]}}})
             elif k == "rds_postgresql":
                 services.append(_rds(i, "amazonRDSPostgreSQLDB", "rdsForPostgreSQL", region, desc))
             elif k == "rds_mysql":
