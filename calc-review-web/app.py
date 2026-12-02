@@ -37,7 +37,9 @@ MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "10000"))
 s3 = boto3.client("s3", config=Config(signature_version="s3v4"),
                   endpoint_url=f"https://s3.{os.environ.get('AWS_REGION', 'us-east-1')}.amazonaws.com")
 lam = boto3.client("lambda")
-bedrock = boto3.client("bedrock-runtime", region_name="us-east-1")
+bedrock = boto3.client("bedrock-runtime", region_name="us-east-1",
+                       config=Config(retries={"max_attempts": 8, "mode": "adaptive"},
+                                     connect_timeout=10, read_timeout=300))
 
 PROMPT = (HERE / "calculator_review_agent" / "prompts" / "system_prompt.md").read_text()
 HTML = (HERE / "index.html").read_text()
@@ -214,9 +216,43 @@ def _generic_worker(job, started, answers, d, event):
                    "finished": int(time.time()), "report": report})
 
 
+class _Ctx:
+    function_name = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "calc-review-web-v2")
+
+
+def _chat_worker(event):
+    job, key, history = event["job"], event.get("key") or "", event.get("messages") or []
+    claims = {"email": event.get("user")}
+    try:
+        summary = _summary_for(key) if key else None
+        out = chat.chat_turn(bedrock, MODEL_ID, history, summary)
+        resp = {"status": "done", "kind": "chat", "reply": out["reply"]}
+        act = out["action"]
+        if act and act[0] == "estimate":
+            if not key and not str(act[1].get("requirements") or "").strip():
+                resp["reply"] = ("Please describe the workloads (servers, databases, storage, other services) or upload "
+                                 "an inventory file with the paperclip, then I can create the estimate.")
+            else:
+                resp["job"] = _start_estimate_job(_Ctx, key, {**act[1], "engine": "ai"}, claims)
+                resp["answers"] = act[1]
+        elif act and act[0] == "review":
+            url = act[1].strip()
+            if url.startswith("https://") and "id=" in url:
+                resp["job"] = _start_review_job(_Ctx, url, claims)
+            else:
+                resp["reply"] = "That doesn't look like a calculator share link. It should contain ?id=..."
+        _put_job(job, resp)
+    except Exception as e:
+        logger.exception("chat failed")
+        _put_job(job, {"status": "error", "kind": "chat", "error": f"The assistant could not reply ({str(e)[:300]}). Please send your message again."})
+
+
 def _worker(event):
     job = event["job"]
     started = event.get("started", int(time.time()))
+    if event.get("kind") == "chat":
+        _chat_worker(event)
+        return
     if event.get("kind") == "estimate":
         try:
             _estimate_worker(event)
@@ -350,24 +386,15 @@ def handler(event, context):
         history = body.get("messages") or []
         if not isinstance(history, list):
             return _resp(400, {"error": "messages must be a list"})
-        summary = _summary_for(key) if key else None
-        out = chat.chat_turn(bedrock, MODEL_ID, history, summary)
-        resp = {"reply": out["reply"]}
-        act = out["action"]
-        if act and act[0] == "estimate":
-            if not key and not str(act[1].get("requirements") or "").strip():
-                resp["reply"] = ("Please describe the workloads (servers, databases, storage, other services) or upload "
-                                 "an inventory file with the paperclip, then I can create the estimate.")
-            else:
-                resp["job"] = _start_estimate_job(context, key, {**act[1], "engine": "ai"}, claims)
-                resp["answers"] = act[1]
-        elif act and act[0] == "review":
-            url = act[1].strip()
-            if url.startswith("https://") and "id=" in url:
-                resp["job"] = _start_review_job(context, url, claims)
-            else:
-                resp["reply"] = "That doesn't look like a calculator share link. It should contain ?id=..."
-        return _resp(200, resp)
+        # answer in the background: no 30-second API Gateway limit, cold starts and slow model replies are fine
+        cjob = uuid.uuid4().hex
+        now = int(time.time())
+        _put_job(cjob, {"status": "running", "kind": "chat", "started": now})
+        lam.invoke(FunctionName=context.function_name, InvocationType="Event",
+                   Payload=json.dumps({"worker": True, "kind": "chat", "job": cjob, "key": key,
+                                       "messages": history[-40:], "user": claims.get("email"),
+                                       "started": now}).encode())
+        return _resp(202, {"chat_job": cjob})
 
     if route == "GET /review/{id}":
         job = (event.get("pathParameters") or {}).get("id", "")

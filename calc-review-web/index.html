@@ -143,12 +143,22 @@ async function doLogin() {
 }
 
 async function api(method, path, body) {
-  const r = await fetch(path, { method, headers: { "Authorization": "Bearer " + session, "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined });
-  if (r.status === 401 || r.status === 403) { showLogin("Your session expired. Please sign in again."); throw new Error("signed out"); }
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || j.message || ("Request failed: " + r.status));
-  return j;
+  // retries cold starts / brief outages (network errors, 429, 5xx) up to 3 times
+  let lastErr;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise((res) => setTimeout(res, 1500 * attempt));
+    let r;
+    try {
+      r = await fetch(path, { method, headers: { "Authorization": "Bearer " + session, "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined });
+    } catch (e) { lastErr = new Error("Network problem, please check your connection"); continue; }
+    if (r.status === 401 || r.status === 403) { showLogin("Your session expired. Please sign in again."); throw new Error("signed out"); }
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) return j;
+    lastErr = new Error(j.error || j.message || ("Request failed: " + r.status));
+    if (!(r.status === 429 || r.status >= 500)) throw lastErr;
+  }
+  throw lastErr;
 }
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 const GREETING = "Hi! I can turn a server inventory into an AWS Pricing Calculator estimate and review it.\n\n" +
@@ -176,7 +186,18 @@ async function turn(userText, shownText) {
   const typing = bubble("bot typing", "Thinking...", true);
   setBusy(true);
   try {
-    const r = await api("POST", "chat", { messages, key: uploadKey });
+    const start = await api("POST", "chat", { messages, key: uploadKey });
+    let r = start;
+    if (start.chat_job) {
+      const t0 = Date.now();
+      for (;;) {
+        await new Promise((res) => setTimeout(res, 1500));
+        let s; try { s = await api("GET", "review/" + start.chat_job); } catch (e) { if (e.message === "signed out") throw e; continue; }
+        if (s.status === "done") { r = s; break; }
+        if (s.status === "error") throw new Error(s.error || "The assistant could not reply. Please try again.");
+        if (Date.now() - t0 > 5 * 60 * 1000) throw new Error("The assistant is taking too long. Please send your message again.");
+      }
+    }
     typing.remove();
     say(r.reply);
     if (r.job) await runJob(r.job);

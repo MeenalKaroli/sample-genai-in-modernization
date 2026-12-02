@@ -15,7 +15,11 @@ logger = logging.getLogger()
 
 KINDS = ["ec2", "ebs", "s3", "alb", "nat", "data_transfer", "rds_postgresql", "rds_mysql", "aurora_postgresql",
          "aurora_mysql", "elasticache_redis", "msk", "efs", "eks", "emr", "cloudwatch_logs", "vpn", "waf",
-         "opensearch", "dynamodb", "lambda", "bedrock", "other"]
+         "opensearch", "dynamodb", "lambda", "bedrock", "redshift", "athena", "glue", "kinesis", "cloudfront",
+         "route53", "ecs_fargate", "api_gateway", "sqs", "sns", "step_functions", "secrets_manager", "backup",
+         "fsx", "workspaces", "directory_service", "other"]
+TABLE_HEADER = "service | sku | pricing model | usage | unit | avg_units | cost | projects"
+CHUNK = 40
 
 SYSTEM = """You are a senior AWS migration architect. You receive a summary of a customer's current environment
 (a cloud bill such as GCP/Azure/AWS, a usage report, an application/database list, any other inventory) and/or a
@@ -33,6 +37,9 @@ Rules:
   Memorystore / Azure Cache for Redis -> elasticache_redis. Managed Kafka / Event Hubs Kafka -> msk.
   Cloud Logging / Log Analytics -> cloudwatch_logs (GB ingested/stored). Cloud NAT -> nat. Cloud Load Balancing /
   App Gateway -> alb. Cloud VPN -> vpn. Cloud Armor / Azure WAF -> waf. Spanner -> aurora_postgresql or dynamodb (say which).
+  BigQuery -> redshift (Redshift Serverless RPU-hours or provisioned nodes) or athena + s3 (say which).
+  Dataflow / Data Fusion -> glue. Pub/Sub -> sqs/sns or kinesis. Cloud Run / Cloud Functions -> ecs_fargate / lambda.
+  Cloud CDN -> cloudfront. Cloud DNS -> route53. API Gateway / Apigee -> api_gateway. Secret Manager -> secrets_manager.
   Internet egress -> data_transfer (GB/month). Vertex AI / Gemini / Azure OpenAI -> bedrock ONLY if the user agreed,
   otherwise exclude.
 - Exclude (list in "excluded" with reason and source cost) things with no AWS infrastructure equivalent or that
@@ -86,30 +93,106 @@ TOOL = {"toolSpec": {
 }}
 
 
-def plan(bedrock, model_id, detail, answers, notes):
-    prompt = (f"Agreed answers: {json.dumps(answers)}\nOther agreed assumptions / instructions: {notes or 'none'}\n\n"
-              f"Current environment:\n{detail[:60000]}\n\nCall record_aws_plan now.")
-    last_err = None
-    for _ in range(2):
+def _clean_items(p):
+    """Keep every item: unknown kinds become 'other' (original kind kept in spec) instead of being dropped."""
+    items = p.get("items") or []
+    if isinstance(items, str):
         try:
-            r = bedrock.converse(modelId=model_id, system=[{"text": SYSTEM}],
-                                 messages=[{"role": "user", "content": [{"text": prompt}]}],
-                                 toolConfig={"tools": [TOOL], "toolChoice": {"any": {}}},
-                                 inferenceConfig={"maxTokens": 10000, "temperature": 0.1})
-            for b in r["output"]["message"]["content"]:
-                tu = b.get("toolUse")
-                if tu and tu.get("name") == "record_aws_plan":
-                    p = tu.get("input") or {}
-                    if isinstance(p, str):
-                        p = json.loads(p)
-                    p["items"] = [i for i in (p.get("items") or []) if isinstance(i, dict) and i.get("kind") in KINDS]
-                    if p["items"]:
-                        return p
-            last_err = "model returned no plan items"
+            items = json.loads(items)
+        except ValueError:
+            items = []
+    out = []
+    for i in items if isinstance(items, list) else []:
+        if not isinstance(i, dict):
+            continue
+        k = str(i.get("kind") or "other").strip().lower().replace(" ", "_").replace("-", "_")
+        if k not in KINDS:
+            i["spec"] = f"{k}: {i.get('spec') or ''}".strip()
+            k = "other"
+        i["kind"] = k
+        i.setdefault("description", k)
+        i.setdefault("region", "")
+        i.setdefault("assumption", "")
+        out.append(i)
+    p["items"] = out
+    for key in ("excluded", "assumptions"):
+        if not isinstance(p.get(key), list):
+            p[key] = []
+    return p
+
+
+def _plan_once(bedrock, model_id, prompt, max_tokens):
+    r = bedrock.converse(modelId=model_id, system=[{"text": SYSTEM}],
+                         messages=[{"role": "user", "content": [{"text": prompt}]}],
+                         toolConfig={"tools": [TOOL], "toolChoice": {"any": {}}},
+                         inferenceConfig={"maxTokens": max_tokens, "temperature": 0.1})
+    stop = r.get("stopReason")
+    for b in r["output"]["message"]["content"]:
+        tu = b.get("toolUse")
+        if tu and tu.get("name") == "record_aws_plan":
+            p = tu.get("input") or {}
+            if isinstance(p, str):
+                p = json.loads(p)
+            return _clean_items(p), stop
+    text = " ".join(b.get("text", "") for b in r["output"]["message"]["content"])[:300]
+    raise ValueError(f"no record_aws_plan call (stop={stop}; text={text!r})")
+
+
+def _plan_part(bedrock, model_id, header, lines, answers, notes, part_label, depth=0):
+    """Plan one slice of the source lines; on failure split it in half and retry."""
+    prompt = (f"Agreed answers: {json.dumps(answers)}\nOther agreed assumptions / instructions: {notes or 'none'}\n\n"
+              f"Current environment:\n{header}\n" + ("\n".join(lines) if lines else "") +
+              (f"\n\nThis is {part_label} of the source lines. Map ONLY the lines listed above; other lines are planned "
+               "separately, so do not add items for them. Group lines into as few items as sensible."
+               if part_label else "") + "\n\nCall record_aws_plan now.")
+    err = None
+    for attempt in range(2):
+        try:
+            p, stop = _plan_once(bedrock, model_id, prompt, 10000)
+            if p["items"] or p["excluded"]:
+                return p
+            err = f"empty plan (stop={stop})"
         except Exception as e:
-            last_err = str(e)
-            logger.warning("plan attempt failed: %s", e)
-    raise ValueError(f"AI mapping failed: {last_err}")
+            err = str(e)
+        logger.warning("plan %s attempt %s failed: %s", part_label or "all", attempt + 1, err)
+    if len(lines) > 8 and depth < 2 and "max_tokens" in (err or ""):      # only split when the answer ran out of space
+        mid = len(lines) // 2
+        a = _plan_part(bedrock, model_id, header, lines[:mid], answers, notes, (part_label or "part") + "a", depth + 1)
+        b = _plan_part(bedrock, model_id, header, lines[mid:], answers, notes, (part_label or "part") + "b", depth + 1)
+        return {"items": a["items"] + b["items"], "excluded": a["excluded"] + b["excluded"],
+                "assumptions": a["assumptions"] + b["assumptions"]}
+    # last resort: never fail the whole estimate because of a few lines
+    return {"items": [], "assumptions": [],
+            "excluded": [{"item": ln.split("|")[0].strip() + " - " + (ln.split("|")[1].strip() if "|" in ln else ""),
+                          "reason": f"AI could not map this line automatically ({err}); add manually",
+                          "source_monthly_cost": _n((ln.split("|") + [""] * 7)[6].replace(",", ""))} for ln in lines]
+            or [{"item": "requirement", "reason": f"AI could not map ({err})", "source_monthly_cost": 0}]}
+
+
+def plan(bedrock, model_id, detail, answers, notes):
+    """Large bills are planned in slices (in parallel) so the model never runs out of output space."""
+    from concurrent.futures import ThreadPoolExecutor
+    detail = detail[:120000]
+    if TABLE_HEADER in detail:
+        head, rows = detail.split(TABLE_HEADER, 1)
+        header = head + TABLE_HEADER
+        lines = [ln for ln in rows.splitlines() if ln.strip()]
+    else:
+        header, lines = detail, []
+    if len(lines) <= CHUNK:
+        p = _plan_part(bedrock, model_id, header, lines, answers, notes, "")
+    else:
+        parts = [lines[i:i + CHUNK] for i in range(0, len(lines), CHUNK)]
+        labels = [f"part {n + 1} of {len(parts)}" for n in range(len(parts))]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda x: _plan_part(bedrock, model_id, header, x[0], answers, notes, x[1]),
+                                    zip(parts, labels)))
+        p = {"items": [i for r in results for i in r["items"]],
+             "excluded": [e for r in results for e in r["excluded"]],
+             "assumptions": list(dict.fromkeys(a for r in results for a in r["assumptions"]))}
+    if not p["items"]:
+        raise ValueError("AI mapping produced no AWS services. Please try again, or describe the target services in chat.")
+    return p
 
 
 def _n(v, default=0):
