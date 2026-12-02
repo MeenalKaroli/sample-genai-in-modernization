@@ -36,7 +36,17 @@
   #report th, #sizing th { background:#f2f3f3; }
   #report h1 { font-size:22px; } #report h2 { font-size:19px; border-bottom:1px solid var(--line); padding-bottom:4px; } #report h3 { font-size:16px; }
   .small { font-size:12px; color:var(--muted); }
-  .chatcard { padding:0; display:flex; flex-direction:column; height:calc(100vh - 190px); min-height:420px; }
+  .chatcard { padding:0; display:flex; flex-direction:row; height:calc(100vh - 190px); min-height:420px; }
+  .chatmain { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #hist { width:240px; border-right:1px solid var(--line); display:flex; flex-direction:column; background:#fafafa; }
+  .histhead { display:flex; justify-content:space-between; align-items:center; padding:12px 12px 8px; }
+  #histList { flex:1; overflow-y:auto; padding:0 6px 10px; }
+  .hitem { display:flex; align-items:flex-start; gap:4px; padding:7px 8px; border-radius:6px; cursor:pointer; margin:2px 0; }
+  .hitem:hover { background:#eef2f6; } .hitem.active { background:#e3ecf8; }
+  .hitem .t { flex:1; overflow:hidden; } .hitem .t div:first-child { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--ink, #16191f); }
+  .hitem .del { visibility:hidden; border:0; background:none; color:#888; padding:0 4px; margin:0; cursor:pointer; }
+  .hitem:hover .del { visibility:visible; }
+  @media (max-width: 800px) { #hist { display:none; } }
   #chat { flex:1; overflow-y:auto; padding:18px; }
   .bubble { max-width:85%; padding:10px 14px; border-radius:12px; margin:8px 0; font-size:14px; line-height:1.45; overflow-x:auto; }
   .bubble p { margin:4px 0; } .bubble ul { margin:4px 0; padding-left:20px; }
@@ -77,6 +87,11 @@
       <button type="button" id="logoutBtn" class="secondary" style="margin:0">Sign out</button>
     </div>
     <div class="card chatcard">
+      <aside id="hist">
+        <div class="histhead"><strong>History</strong><span id="saveState" class="small"></span></div>
+        <div id="histList" class="small">Loading...</div>
+      </aside>
+      <div class="chatmain">
       <div id="chat"></div>
       <div id="attach" class="small hidden"></div>
       <div class="composer">
@@ -84,6 +99,7 @@
         <button id="clipBtn" type="button" class="secondary" title="Upload inventory: RVTools, server list, cloud bill, usage report or any Excel/CSV">&#128206;</button>
         <textarea id="input" rows="1" placeholder="Describe your workloads, answer a question, or paste a calculator link to review..."></textarea>
         <button id="sendBtn" type="button">Send</button>
+      </div>
       </div>
     </div>
     <div class="small">Model: __MODEL__. Sizing and service mapping are done by the AI model; costs, MAP ARR and savings are calculated by code. Review results before sharing.</div>
@@ -111,7 +127,7 @@ async function cognito(target, body) {
 function claims(token) {
   try { return JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))); } catch (e) { return {}; }
 }
-function showApp() { $("login").classList.add("hidden"); $("app").classList.remove("hidden"); $("who").textContent = claims(session).email || ""; }
+function showApp() { $("login").classList.add("hidden"); $("app").classList.remove("hidden"); $("who").textContent = claims(session).email || ""; loadHistory(); }
 function showLogin(msg) {
   session = null; store("idToken", null);
   $("app").classList.add("hidden"); $("login").classList.remove("hidden"); $("who").textContent = "";
@@ -173,11 +189,72 @@ function bubble(cls, html, isText) {
   if (isText) d.textContent = html; else d.innerHTML = html;
   $("chat").appendChild(d); $("chat").scrollTop = $("chat").scrollHeight; return d;
 }
-function say(text) { messages.push({ role: "assistant", text }); return bubble("bot", md(text)); }
+function say(text) { messages.push({ role: "assistant", text }); if (typeof scheduleSave === "function") scheduleSave(); return bubble("bot", md(text)); }
 function setBusy(b) { busy = b; $("sendBtn").disabled = b; $("clipBtn").disabled = b; }
 
+// ---------- chat history (saved per user for 90 days)
+let chatSess = null, saveTimer = null;
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+function sessTitle() {
+  const first = messages.find((m) => m.role === "user");
+  if (chatSess && chatSess.upload && chatSess.upload.name) return chatSess.upload.name;
+  return first ? first.text.replace(/^I have uploaded the inventory file /, "").slice(0, 70) : "New chat";
+}
+function scheduleSave() {
+  if (!chatSess || !messages.some((m) => m.role === "user")) return;
+  clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 600);
+}
+async function saveNow() {
+  if (!chatSess) return;
+  chatSess.messages = messages; chatSess.title = sessTitle();
+  try { $("saveState").textContent = "Saving..."; await api("POST", "chat", { op: "session_save", session: chatSess });
+        $("saveState").textContent = "Saved"; loadHistory(); }
+  catch (e) { $("saveState").textContent = e.message === "signed out" ? "" : "Not saved"; }
+}
+function fmtTime(ts) { const d = new Date(ts * 1000); return d.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }); }
+async function loadHistory() {
+  let r; try { r = await api("POST", "chat", { op: "sessions_list" }); } catch (e) { $("histList").textContent = e.message === "signed out" ? "" : "Could not load history"; return; }
+  const list = $("histList"); list.innerHTML = "";
+  if (!r || !Array.isArray(r.sessions)) { list.textContent = "History not available yet."; return; }
+  if (!r.sessions.length) { list.textContent = "No saved chats yet."; return; }
+  for (const it of r.sessions) {
+    const row = document.createElement("div"); row.className = "hitem" + (chatSess && chatSess.id === it.id ? " active" : "");
+    const t = document.createElement("div"); t.className = "t";
+    const a = document.createElement("div"); a.textContent = it.title;
+    const b = document.createElement("div"); b.textContent = fmtTime(it.updated) + (it.estimates ? " · " + it.estimates + " estimate" + (it.estimates > 1 ? "s" : "") : "");
+    t.append(a, b);
+    const del = document.createElement("button"); del.className = "del"; del.title = "Delete chat"; del.textContent = "\u2715";
+    del.onclick = async (ev) => { ev.stopPropagation(); if (!confirm("Delete this chat from history?")) return;
+      try { await api("POST", "chat", { op: "session_delete", id: it.id }); } catch (e) {} if (chatSess && chatSess.id === it.id) newChat(); loadHistory(); };
+    row.append(t, del); row.onclick = () => { if (!busy) openSession(it.id); };
+    list.appendChild(row);
+  }
+}
+async function openSession(id) {
+  let r; try { r = await api("POST", "chat", { op: "session_get", id }); } catch (e) { if (e.message !== "signed out") bubble("bot err", "Error: " + e.message, true); return; }
+  const sv = r && r.session;
+  if (!sv) { bubble("bot err", "Could not open that chat.", true); return; }
+  chatSess = { id: sv.id, created: sv.created, upload: sv.upload || null, results: sv.results || [] };
+  messages = []; $("chat").innerHTML = "";
+  uploadKey = sv.upload ? sv.upload.key : null; lastName = sv.upload ? sv.upload.name.replace(/\.[^.]+$/, "") : "estimate";
+  if (sv.upload) { $("attach").textContent = "Inventory: " + sv.upload.name + (Date.now() / 1000 - (sv.upload.at || sv.created) > 7 * 86400 ? " (file expired after 7 days; upload again to re-run)" : ""); $("attach").classList.remove("hidden"); }
+  else $("attach").classList.add("hidden");
+  const byPos = {}; for (const res of chatSess.results) (byPos[res.after] = byPos[res.after] || []).push(res);
+  (sv.messages || []).forEach((m, i) => {
+    (byPos[i] || []).forEach((res) => renderResult(res));
+    messages.push(m);
+    if (m.role === "user") bubble("me", m.text.startsWith("I have uploaded the inventory file ") ? "\u{1F4CE} " + m.text.slice(35).split(". ")[0] : m.text, true);
+    else bubble("bot", md(m.text));
+  });
+  (byPos[(sv.messages || []).length] || []).forEach((res) => renderResult(res));
+  $("saveState").textContent = ""; loadHistory();
+}
+
 function newChat() {
-  messages = []; uploadKey = null; $("chat").innerHTML = ""; $("attach").classList.add("hidden"); say(GREETING);
+  messages = []; uploadKey = null; $("chat").innerHTML = ""; $("attach").classList.add("hidden");
+  chatSess = { id: newId(), created: Math.floor(Date.now() / 1000), upload: null, results: [] };
+  $("saveState").textContent = ""; say(GREETING);
+  if (session) loadHistory();
 }
 
 async function turn(userText, shownText) {
@@ -222,6 +299,7 @@ async function upload(f) {
     const put = await fetch(up.upload_url, { method: "PUT", body: f });
     if (!put.ok) throw new Error("Upload failed (" + put.status + ")");
     note.remove(); uploadKey = up.key; lastName = f.name.replace(/\.[^.]+$/, "");
+    if (chatSess) chatSess.upload = { key: up.key, name: f.name, at: Math.floor(Date.now() / 1000) };
     $("attach").textContent = "Inventory: " + f.name; $("attach").classList.remove("hidden");
     setBusy(false);
     await turn("I have uploaded the inventory file " + f.name + ". Please look at it and ask me what you need.", "\u{1F4CE} " + f.name);
@@ -243,7 +321,7 @@ async function runJob(job) {
   }
 }
 
-function showResult(s, secs) {
+function renderResult(s) {
   const full = (s.calculator_url ? "**AWS Pricing Calculator estimate:** " + s.calculator_url + "\n\n" : "") +
                (s.sizing ? "## Sizing summary\n\n" + s.sizing + "\n\n" : "") + (s.report || "");
   const d = bubble("result", "");
@@ -262,9 +340,16 @@ function showResult(s, secs) {
   btn.onclick = () => { const blob = new Blob([full], { type: "text/markdown" }); const a = document.createElement("a");
     a.href = URL.createObjectURL(blob); a.download = "calculator-review-" + lastName + ".md"; a.click(); };
   d.appendChild(btn);
+}
+
+function showResult(s, secs) {
+  renderResult(s);
+  if (chatSess) chatSess.results.push({ after: messages.length, calculator_url: s.calculator_url || "", sizing: s.sizing || "",
+                                        report: s.report || "", finished: s.finished || Math.floor(Date.now() / 1000) });
   messages.push({ role: "assistant", text: "Done in " + secs + "s. " + (s.calculator_url ? "Calculator estimate: " + s.calculator_url + ". " : "") +
     "The sizing table and review report are shown above. Ask me if you want to change anything and re-run." });
   bubble("bot", md("Done in " + secs + "s. Want to change anything (region, pricing, licences...) and re-run?"));
+  saveNow();
 }
 
 $("loginBtn").addEventListener("click", doLogin);

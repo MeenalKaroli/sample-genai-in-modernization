@@ -10,6 +10,6 @@ COPY --from=node /opt/calcmcp /opt/calcmcp
 RUN node --version && test -f /opt/calcmcp/node_modules/sample-aws-pricing-calculator-mcp/dist/mcp-server.js
 RUN pip install --no-cache-dir "mcp==2.3.0" "openpyxl>=3.1" "requests>=2.31"
 COPY calculator_review_agent ${LAMBDA_TASK_ROOT}/calculator_review_agent
-COPY app.py sizing.py calc_estimator.py ai_sizing.py chat.py digest.py mapper.py index.html ${LAMBDA_TASK_ROOT}/
+COPY app.py sizing.py calc_estimator.py ai_sizing.py chat.py digest.py mapper.py sessions.py index.html ${LAMBDA_TASK_ROOT}/
 ENV HOME=/tmp NODE_BIN=/usr/local/bin/node
 CMD ["app.handler"]

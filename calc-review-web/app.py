@@ -22,6 +22,7 @@ from calculator_review_agent.core.analyzer import CalcReviewAnalyzer
 import sizing
 import ai_sizing
 import chat
+import sessions
 import digest
 import mapper
 import calc_estimator
@@ -412,6 +413,12 @@ def handler(event, context):
 
     if route == "POST /chat":
         body = _json_body(event)
+        if body.get("op"):                       # chat history operations ride on the existing chat route
+            try:
+                status, payload = sessions.handle(str(body["op"]), body, claims, s3, BUCKET)
+            except (ValueError, PermissionError) as e:
+                status, payload = 400, {"error": str(e)}
+            return _resp(status, payload)
         key = str(body.get("key") or "")
         if key and (not key.startswith("uploads/") or ".." in key):
             return _resp(400, {"error": "Invalid upload key"})
