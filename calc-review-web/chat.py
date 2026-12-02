@@ -32,7 +32,12 @@ How to work:
    only if present; powered-off servers only if any; storage used vs provisioned; optional extras; estimate name.
    For a TYPED REQUIREMENT ask the same commercial questions (region, pricing model / Savings Plans, Graviton, HA,
    prod vs non-prod hours, extras like load balancers, NAT, backup, data transfer, estimate name).
-   For a CLOUD BILL / USAGE REPORT / OTHER TABLE ask about: target AWS region (default: same geography as the source,
+   For a CLOUD BILL, FIRST confirm the BILLING PERIOD shown in the summary (e.g. "This bill covers about 3 months
+   (1 Sep to 2 Dec), so I'll size from monthly averages, correct?"). If it says unknown, ask how many months it covers.
+   This matters because every size is calculated from it. Then show the cost split by source region and ask which AWS
+   region each should map to (default: Mumbai -> ap-south-1, Americas/US -> us-east-1) and where the services with no
+   region in the bill (e.g. BigQuery, Cloud Run Functions) should go.
+   For a CLOUD BILL / USAGE REPORT / OTHER TABLE also ask about: target AWS region (default: same geography as the source,
    e.g. Mumbai ap-south-1 for asia-south1/Mumbai); like-for-like vs right-sized (e.g. 20% headroom or 10-20% lower);
    commitments (map committed-use/reserved to Savings Plans 1yr/3yr? default Compute Savings Plan 3yr for committed
    workloads, On-Demand for the rest; keep spot/preemptible as Spot?); Graviton (ARM) instances where possible (default no);
@@ -42,7 +47,8 @@ How to work:
    matching AWS region?; estimate name. Mention the biggest cost areas so the user knows what drives the estimate.
 4. Keep it to about 3-4 short rounds. If the user says "use defaults" or similar, accept defaults for everything not yet answered.
 5. Before starting, show a short bullet summary of all choices and ask "Shall I create the estimate?". When they confirm,
-   call start_estimate with all answers, and put every other agreed assumption in "notes" in full. If the requirement
+   call start_estimate with all answers (for bills include source_period_months), and put every other agreed
+   assumption in "notes" in full, including the region mapping. If the requirement
    was typed (with or without a file), put the COMPLETE agreed requirement list with all quantities and sizes in
    "requirements".
 6. If an estimate failed (a message starting "Sorry, that failed"), do NOT guess causes or invent AWS services or
@@ -75,6 +81,8 @@ ANSWER_PROPS = {
     "requirements": {"type": "string", "description": "The full typed workload requirement agreed in the chat, item by "
                      "item with quantities and sizes (servers, databases, storage, network, other services). Empty if "
                      "everything comes from the uploaded file."},
+    "source_period_months": {"type": "number", "description": "For bills: how many months of usage the file covers, "
+                             "as confirmed by the user (the summary shows the detected BILLING PERIOD)."},
     "notes": {"type": "string", "description": "All other assumptions agreed in the chat, in full: service mappings "
               "(e.g. Gemini -> Bedrock or exclude), exclusions, HA choices, Graviton yes/no, growth/headroom, spot usage, "
               "commitment choices, regions for non-India workloads."},

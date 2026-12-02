@@ -18,7 +18,7 @@ KINDS = ["ec2", "ebs", "s3", "alb", "nat", "data_transfer", "rds_postgresql", "r
          "opensearch", "dynamodb", "lambda", "bedrock", "redshift", "athena", "glue", "kinesis", "cloudfront",
          "route53", "ecs_fargate", "api_gateway", "sqs", "sns", "step_functions", "secrets_manager", "backup",
          "fsx", "workspaces", "directory_service", "other"]
-TABLE_HEADER = "service | sku | pricing model | usage | unit | avg_units | cost | projects"
+from digest import TABLE_HEADER
 CHUNK = 40
 
 SYSTEM = """You are a senior AWS migration architect. You receive a summary of a customer's current environment
@@ -45,6 +45,9 @@ Rules:
 - Exclude (list in "excluded" with reason and source cost) things with no AWS infrastructure equivalent or that
   the user asked to exclude: third-party marketplace subscriptions, support plans, Maps/Geocoding APIs,
   security subscriptions, credits/discounts, zero-cost lines.
+- Bills: use the MONTHLY figures and the 'monthly avg capacity' column (never period totals). Put each item in the
+  AWS region matching its source region column (e.g. Mumbai -> ap-south-1, Americas / US / us-central1 -> us-east-1)
+  unless the user chose one region for everything.
 - Quantities must come from the source data (show the arithmetic in "assumption", e.g. "147,882 core-h / 730 = 203 vCPU
   -> 26 x m7i.2xlarge"). Apply the user's headroom/right-sizing choice. Keep the plan to at most ~30 items by grouping.
 - region = the AWS target region the user chose (unless an item clearly runs in another region, e.g. a US workload).
@@ -165,7 +168,7 @@ def _plan_part(bedrock, model_id, header, lines, answers, notes, part_label, dep
     return {"items": [], "assumptions": [],
             "excluded": [{"item": ln.split("|")[0].strip() + " - " + (ln.split("|")[1].strip() if "|" in ln else ""),
                           "reason": f"AI could not map this line automatically ({err}); add manually",
-                          "source_monthly_cost": _n((ln.split("|") + [""] * 7)[6].replace(",", ""))} for ln in lines]
+                          "source_monthly_cost": _n((ln.split("|") + [""] * 8)[7].replace(",", ""))} for ln in lines]
             or [{"item": "requirement", "reason": f"AI could not map ({err})", "source_monthly_cost": 0}]}
 
 

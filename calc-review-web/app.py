@@ -167,7 +167,11 @@ def _estimate_worker(event):
     filename = key.rsplit("/", 1)[-1]
     _put_job(job, {"status": "running", "stage": "Reading inventory", "started": started})
     data = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
-    d = digest.build_digest(data, filename)
+    try:
+        months_override = float(answers.get("source_period_months") or 0) or None
+    except (TypeError, ValueError):
+        months_override = None
+    d = digest.build_digest(data, filename, months_override)
     if req and d["kind"] == "server_inventory":
         answers = {**answers, "notes": (str(answers.get("notes") or "") + "\nAdditional typed requirement: " + req)[:4000]}
     if d["kind"] != "server_inventory" or req:
@@ -220,6 +224,32 @@ def _estimate_worker(event):
                    "finished": int(time.time()), "report": report})
 
 
+def _plan_vs_calculator(url, services, pending):
+    """Read the saved calculator back and compare it with what we intended to put in it."""
+    try:
+        out = CalcReviewAnalyzer().analyze_url(url)
+    except Exception as e:
+        return f"\n\n_Plan vs calculator check skipped: {str(e)[:150]}_"
+    raw = out.get("raw_services") or []
+    if not raw:
+        return "\n\n_Plan vs calculator check: could not read the saved estimate._"
+    esc = lambda t: str(t or "").replace("|", "/").replace("\n", " ")
+    found = " ".join(f"{r.get('description', '')} {r.get('service_name', '')}".lower() for r in raw)
+    intended = [(x.get("config") or {}).get("description") or x.get("service") for x in services] + \
+               [p.get("description") or p.get("kind") for p in pending]
+    missing = list(dict.fromkeys(d for d in intended if d and d.lower()[:40] not in found))
+    total = sum(float(r.get("monthly_cost") or 0) for r in raw)
+    lines = ["", "", "### Plan vs calculator (read back from the saved estimate)", "",
+             f"**{len(raw)} line items in the calculator, USD {total:,.2f}/month.** "
+             + ("✅ Every planned item is present." if not missing else
+                f"⚠️ {len(missing)} planned item(s) not found in the calculator: " + "; ".join(map(esc, missing[:15]))),
+             "", "| Service | Region | Description | Configuration | USD / month |", "|---|---|---|---|---|"]
+    for r in sorted(raw, key=lambda r: -float(r.get("monthly_cost") or 0))[:60]:
+        lines.append(f"| {esc(r.get('service_name'))} | {esc(r.get('region'))} | {esc(r.get('description'))[:60]} | "
+                     f"{esc(r.get('config_summary'))[:140]} | {float(r.get('monthly_cost') or 0):,.2f} |")
+    return "\n".join(lines)
+
+
 def _generic_worker(job, started, answers, d, event):
     """Cloud bill / usage report / any table: AI maps to AWS, MCP builds the estimate, then review."""
     a = sizing.merge_answers(answers)
@@ -241,6 +271,9 @@ def _generic_worker(job, started, answers, d, event):
         names = ", ".join(f"{i.get('kind')} ({i.get('description')})" for i in pending)
         table += f"\n\n**Not added to the calculator automatically (add manually):** {names}"
     url = est["url"]
+    _put_job(job, {"status": "running", "stage": "Checking the calculator against the plan", "started": started,
+                   "sizing": table, "calculator_url": url})
+    table += _plan_vs_calculator(url, services, pending)
     _put_job(job, {"status": "running", "stage": "Reviewing the new estimate", "started": started,
                    "sizing": table, "calculator_url": url})
     report = run_review(url)
