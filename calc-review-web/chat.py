@@ -45,9 +45,17 @@ How to work:
    Amazon Bedrock equivalent or exclude (default exclude, mention it separately); third-party marketplace, support,
    Maps/Geocoding APIs and security subscriptions (default exclude); workloads in other regions (e.g. US) keep in a
    matching AWS region?; estimate name. Mention the biggest cost areas so the user knows what drives the estimate.
+   DATABASES: whenever the file or the typed requirement has databases (Cloud SQL, Azure SQL / Database for MySQL /
+   PostgreSQL, RDS, SQL Server or Oracle servers, MySQL/PostgreSQL VMs to move to managed RDS...), ALWAYS ask before
+   creating the estimate, in one question:
+   (a) database pricing: On-Demand, or Reserved Instances 1 year (No / Partial / All Upfront) or 3 years (Partial / All
+       Upfront) - suggest Reserved 1 year No Upfront for production, because MAP needs optimized pricing (not-optimized
+       ARR under 10%); (b) Single-AZ or Multi-AZ (suggest Multi-AZ for production, or match the source: zonal = Single-AZ,
+       regional/HA = Multi-AZ); (c) the engine if it is not clear. Put the answers in rds_pricing and rds_deployment.
 4. Keep it to about 3-4 short rounds. If the user says "use defaults" or similar, accept defaults for everything not yet answered.
 5. Before starting, show a short bullet summary of all choices and ask "Shall I create the estimate?". When they confirm,
-   call start_estimate with all answers (for bills include source_period_months), and put every other agreed
+   call start_estimate with all answers (for bills include source_period_months; with databases include rds_pricing
+   and rds_deployment), and put every other agreed
    assumption in "notes" in full, including the region mapping. If the requirement
    was typed (with or without a file), put the COMPLETE agreed requirement list with all quantities and sizes in
    "requirements".
@@ -81,6 +89,11 @@ ANSWER_PROPS = {
     "requirements": {"type": "string", "description": "The full typed workload requirement agreed in the chat, item by "
                      "item with quantities and sizes (servers, databases, storage, network, other services). Empty if "
                      "everything comes from the uploaded file."},
+    "rds_pricing": {"type": "string", "enum": ["ondemand", "ri_1yr_no_upfront", "ri_1yr_partial_upfront",
+                    "ri_1yr_all_upfront", "ri_3yr_partial_upfront", "ri_3yr_all_upfront"],
+                    "description": "Pricing for managed databases (RDS/Aurora), as agreed with the user"},
+    "rds_deployment": {"type": "string", "enum": ["single_az", "multi_az"],
+                       "description": "Database deployment, as agreed with the user"},
     "source_period_months": {"type": "number", "description": "For bills: how many months of usage the file covers, "
                              "as confirmed by the user (the summary shows the detected BILLING PERIOD)."},
     "notes": {"type": "string", "description": "All other assumptions agreed in the chat, in full: service mappings "

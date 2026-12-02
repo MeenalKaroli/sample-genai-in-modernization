@@ -13,6 +13,8 @@ import sizing
 
 logger = logging.getLogger()
 
+RDS_PRICING_KEYS = ("ondemand", "ri_1yr_no_upfront", "ri_1yr_partial_upfront", "ri_1yr_all_upfront",
+                    "ri_3yr_partial_upfront", "ri_3yr_all_upfront")
 KINDS = ["ec2", "ebs", "s3", "alb", "nat", "data_transfer", "rds_postgresql", "rds_mysql", "aurora_postgresql",
          "aurora_mysql", "elasticache_redis", "msk", "efs", "eks", "emr", "cloudwatch_logs", "vpn", "waf",
          "opensearch", "dynamodb", "lambda", "bedrock", "redshift", "athena", "glue", "kinesis", "cloudfront",
@@ -48,6 +50,9 @@ Rules:
 - Bills: use the MONTHLY figures and the 'monthly avg capacity' column (never period totals). Put each item in the
   AWS region matching its source region column (e.g. Mumbai -> ap-south-1, Americas / US / us-central1 -> us-east-1)
   unless the user chose one region for everything.
+- Databases: use answers.rds_pricing (On-Demand or Reserved term/upfront) and answers.rds_deployment (single_az /
+  multi_az) for every rds_*/aurora_* item unless the user said otherwise for a specific database; put the pricing in
+  db_pricing and, for aurora/other engines, also in spec.
 - Map EACH source line to exactly ONE AWS item and never map the same source line or the same database/storage twice.
   Group the vCPU, RAM and storage lines of one service+region into ONE item (e.g. Cloud SQL vCPU + RAM + storage in
   Americas -> one rds_mysql item). Different storage classes map once each (Standard -> S3 Standard, Nearline ->
@@ -79,6 +84,8 @@ ITEM = {
         "utilization_pct": {"type": "number", "description": "% of month running (100 = 24/7)"},
         "storage_gb": {"type": "number"},
         "multi_az": {"type": "boolean"},
+        "db_pricing": {"type": "string", "enum": list(RDS_PRICING_KEYS),
+                       "description": "Databases only: pricing agreed with the user (default from answers.rds_pricing)"},
         "data_gb_month": {"type": "number", "description": "GB per month (data processed / transferred / ingested)"},
         "transfer_type": {"type": "string", "enum": ["internet_out", "intra_region", "inter_region"],
                           "description": "For data_transfer items"},
@@ -262,20 +269,40 @@ def _n(v, default=0):
         return default
 
 
-def _rds(i, code, template, region, desc):
-    return {"service": code, "estimateFor": template, "group": "Databases", "config": {
-        "region": region, "description": desc,
-        "columnFormIPM": {"value": [{
+RDS_PRICING = {   # answer -> (TermType, LeaseContractLength, PurchaseOption) as used in the AWS price list
+    "ondemand": ("OnDemand", None, None),
+    "ri_1yr_no_upfront": ("Reserved", "1yr", "No Upfront"),
+    "ri_1yr_partial_upfront": ("Reserved", "1yr", "Partial Upfront"),
+    "ri_1yr_all_upfront": ("Reserved", "1yr", "All Upfront"),
+    "ri_3yr_partial_upfront": ("Reserved", "3yr", "Partial Upfront"),
+    "ri_3yr_all_upfront": ("Reserved", "3yr", "All Upfront"),
+}
+
+
+def _rds(i, code, template, region, desc, answers=None):
+    answers = answers or {}
+    term, lease, option = RDS_PRICING.get(i.get("db_pricing") or answers.get("rds_pricing") or "ondemand", RDS_PRICING["ondemand"])
+    multi = i.get("multi_az")
+    if multi is None and answers.get("rds_deployment"):
+        multi = answers["rds_deployment"] == "multi_az"
+    row = {
             "Number of Nodes": {"value": str(max(1, int(_n(i.get("count"), 1))))},
             "Instance Type": {"value": i.get("instance_type") or "db.r6g.large"},
-            "Deployment Option": {"value": "Multi-AZ" if i.get("multi_az") else "Single-AZ"},
-            "TermType": {"value": "OnDemand"},
-            "undefined": {"value": {"unit": str(int(_n(i.get("utilization_pct"), 100))), "selectedId": "%Utilized/Month"}}}]},
+            "Deployment Option": {"value": "Multi-AZ" if multi else "Single-AZ"},
+            "TermType": {"value": term},
+            "undefined": {"value": {"unit": str(int(_n(i.get("utilization_pct"), 100))), "selectedId": "%Utilized/Month"}}}
+    if term == "Reserved":
+        row["LeaseContractLength"] = {"value": lease}
+        row["PurchaseOption"] = {"value": option}
+        row["undefined"] = {"value": {"unit": "100", "selectedId": "%Utilized/Month"}}      # reserved = always on
+    return {"service": code, "estimateFor": template, "group": "Databases", "config": {
+        "region": region, "description": desc,
+        "columnFormIPM": {"value": [row]},
         ("storageVolume" if code == "amazonRDSPostgreSQLDB" else "storageType"): "General Purpose-GP3",
         "storageAmount": {"value": str(int(max(20, _n(i.get("storage_gb"), 100)))), "unit": "gb|NA"}}}
 
 
-def to_services(p, default_region):
+def to_services(p, default_region, answers=None):
     """Returns (services, pending_items)."""
     services, pending = [], []
     for n, i in enumerate(p.get("items") or [], start=1):
@@ -327,9 +354,9 @@ def to_services(p, default_region):
                         {"entryType": "OUTBOUND", "value": "0" if intra else gb, "unit": "gb_month", "toRegion": "External"},
                         {"entryType": "INTRA_REGION", "value": gb if intra else "0", "unit": "gb_month"}]}}})
             elif k == "rds_postgresql":
-                services.append(_rds(i, "amazonRDSPostgreSQLDB", "rdsForPostgreSQL", region, desc))
+                services.append(_rds(i, "amazonRDSPostgreSQLDB", "rdsForPostgreSQL", region, desc, answers))
             elif k == "rds_mysql":
-                services.append(_rds(i, "amazonRDSMySQLDB", "mySQLDB", region, desc))
+                services.append(_rds(i, "amazonRDSMySQLDB", "mySQLDB", region, desc, answers))
             else:
                 pending.append(i)
         except Exception as e:      # malformed item -> let the agent handle it

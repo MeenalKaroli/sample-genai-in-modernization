@@ -257,7 +257,7 @@ def _generic_worker(job, started, answers, d, event):
     answers = {k: v for k, v in answers.items() if k != "requirements"}
     _put_job(job, {"status": "running", "stage": "AI is mapping the inventory to AWS services", "started": started})
     p = mapper.plan(bedrock, MODEL_ID, d["detail"], {k: v for k, v in answers.items() if k != "notes"}, notes)
-    services, pending = mapper.to_services(p, a["region"])
+    services, pending = mapper.to_services(p, a["region"], answers)
     table = mapper.mapping_markdown(p, d["summary"], d.get("currency"))
     _put_job(job, {"status": "running", "started": started, "sizing": table,
                    "stage": f"Creating calculator estimate ({len(services)} core + {len(pending)} other services)"})
@@ -267,6 +267,8 @@ def _generic_worker(job, started, answers, d, event):
         raise ValueError("Could not create the calculator estimate: " + (est.get("error") or "unknown error"))
     if est.get("dropped"):
         table += "\n\n**Could not be added to the calculator (add manually):** " + ", ".join(map(str, est["dropped"]))
+    for note in [l for l in (est.get("log") or []) if str(l).startswith("NOTE:")]:
+        table += "\n\n**" + note[5:].strip() + "**"
     if pending and not est.get("added_pending"):
         names = ", ".join(f"{i.get('kind')} ({i.get('description')})" for i in pending)
         table += f"\n\n**Not added to the calculator automatically (add manually):** {names}"

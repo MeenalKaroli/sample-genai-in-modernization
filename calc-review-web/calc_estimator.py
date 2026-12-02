@@ -213,8 +213,26 @@ async def robust_build(session, services, name, bedrock, model_id, log, label="b
         except Exception as e:
             logger.exception("AI repair failed")
             log.append(f"AI repair failed: {e}")
-    # last resort: drop the entries that still fail, keep the rest
+    # simplify before dropping: databases whose Reserved pricing fields were rejected -> On-Demand
     _, _, failing = auto_fix(services, text)
+    simplified = []
+    for svc in services:
+        rows = ((svc.get("config") or {}).get("columnFormIPM") or {}).get("value") or []
+        if _svc_key(svc) in failing and rows and isinstance(rows[0], dict) and \
+                (rows[0].get("TermType") or {}).get("value") == "Reserved":
+            rows[0]["TermType"] = {"value": "OnDemand"}
+            rows[0].pop("LeaseContractLength", None)
+            rows[0].pop("PurchaseOption", None)
+            simplified.append((svc.get("config") or {}).get("description") or _svc_key(svc))
+    if simplified:
+        url, text = await build(services)
+        log.append(f"{label} with {len(simplified)} database(s) moved to On-Demand: {'ok' if url else 'failed'}")
+        log.append("NOTE: Reserved pricing was rejected by the calculator for: " + "; ".join(simplified)
+                   + " - priced On-Demand; set Reserved manually in the calculator.")
+        if url:
+            return url, [], ""
+        _, _, failing = auto_fix(services, text)
+    # last resort: drop the entries that still fail, keep the rest
     keep = [s for s in services if _svc_key(s) not in failing]
     dropped = [s for s in services if _svc_key(s) in failing]
     if keep and dropped:
