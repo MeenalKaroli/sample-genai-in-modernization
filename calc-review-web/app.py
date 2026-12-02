@@ -32,14 +32,46 @@ logger.setLevel(logging.INFO)
 HERE = Path(__file__).parent
 BUCKET = os.environ["JOBS_BUCKET"]
 MODEL_ID = os.environ.get("MODEL_ID", "global.amazon.nova-2-lite-v1:0")
+FALLBACK_MODEL_ID = os.environ.get("FALLBACK_MODEL_ID", "global.amazon.nova-2-lite-v1:0")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "10000"))
 
 s3 = boto3.client("s3", config=Config(signature_version="s3v4"),
                   endpoint_url=f"https://s3.{os.environ.get('AWS_REGION', 'us-east-1')}.amazonaws.com")
 lam = boto3.client("lambda")
-bedrock = boto3.client("bedrock-runtime", region_name="us-east-1",
-                       config=Config(retries={"max_attempts": 8, "mode": "adaptive"},
-                                     connect_timeout=10, read_timeout=300))
+_bedrock_raw = boto3.client("bedrock-runtime", region_name="us-east-1",
+                            config=Config(retries={"max_attempts": 8, "mode": "adaptive"},
+                                          connect_timeout=10, read_timeout=300))
+
+
+class _BedrockWithFallback:
+    """If the chosen model is blocked (e.g. SCP denies Anthropic) or unavailable, use the fallback model instead
+    of failing. Remembers the switch for the rest of this Lambda container."""
+    blocked = set()
+
+    def converse(self, **kw):
+        mid = kw.get("modelId")
+        if mid in self.blocked and FALLBACK_MODEL_ID:
+            kw["modelId"] = FALLBACK_MODEL_ID
+        try:
+            return _bedrock_raw.converse(**kw)
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            msg = str(e).lower()
+            model_problem = code in ("AccessDeniedException", "ResourceNotFoundException") or (
+                code == "ValidationException" and ("model" in msg or "inference profile" in msg))
+            if not model_problem or not FALLBACK_MODEL_ID or kw.get("modelId") == FALLBACK_MODEL_ID:
+                raise
+            logger.warning("Model %s unavailable (%s: %s); using fallback %s", kw.get("modelId"), code,
+                           str(e)[:200], FALLBACK_MODEL_ID)
+            self.blocked.add(mid)
+            kw["modelId"] = FALLBACK_MODEL_ID
+            return _bedrock_raw.converse(**kw)
+
+    def __getattr__(self, name):
+        return getattr(_bedrock_raw, name)
+
+
+bedrock = _BedrockWithFallback()
 
 PROMPT = (HERE / "calculator_review_agent" / "prompts" / "system_prompt.md").read_text()
 HTML = (HERE / "index.html").read_text()

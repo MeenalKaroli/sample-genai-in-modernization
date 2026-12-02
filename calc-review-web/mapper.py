@@ -1,6 +1,6 @@
 """AI mapping for non-server inventories (cloud bills, usage reports, any table).
 
-1. plan(): Nova reads the digest + agreed assumptions and returns a structured AWS bill of materials
+1. plan(): the model reads the digest + agreed assumptions and returns a structured AWS bill of materials
    (record_aws_plan tool). Code never invents numbers; the model explains each mapping.
 2. to_services(): code converts plan items it knows how to express (EC2, EBS, S3, ALB, NAT, data transfer,
    RDS PostgreSQL/MySQL) into Pricing Calculator MCP entries. Everything else is returned as "pending"

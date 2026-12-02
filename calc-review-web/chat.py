@@ -1,4 +1,4 @@
-"""Chat front end: Nova reads the uploaded inventory summary, asks the questions it needs in plain
+"""Chat front end: the model reads the uploaded inventory summary, asks the questions it needs in plain
 language, confirms, then calls start_estimate (or review_link for an existing calculator link)."""
 import json
 import logging
