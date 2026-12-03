@@ -101,18 +101,84 @@ async def _agent_fix(session, bedrock, model_id, services, name, last_error, log
     return url, text
 
 
-async def _agent_extend(session, bedrock, model_id, services, pending, name, log):
-    prompt = (
-        "You are completing an AWS Pricing Calculator estimate. The services JSON below is already valid. Add one entry "
-        "for each PENDING item: use search_services to find the right service key, get_service_fields to get exact field "
-        "IDs, units and valid values (start from the catalog minimalConfig when one is returned), then call build_estimate "
-        "once with ALL existing entries plus the new ones. Use each item's region and description. If build_estimate "
-        "reports an error for one of the new entries, fix it or drop only that entry and try again. Never drop the "
-        "existing entries.\n\n"
-        f"Estimate name: {name}\n\nExisting services JSON:\n{json.dumps(services)[:30000]}\n\n"
-        f"PENDING items:\n{json.dumps(pending)[:15000]}"
-    )
-    return await _agent_loop(session, bedrock, model_id, prompt, log, turns=24)
+ENTRY_TOOL = {"toolSpec": {
+    "name": "record_entries",
+    "description": "Record one calculator entry per pending item.",
+    "inputSchema": {"json": {"type": "object", "properties": {"entries": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"item_index": {"type": "integer"},
+                       "service": {"type": "string", "description": "Calculator service key"},
+                       "estimateFor": {"type": "string", "description": "Template id, if the fields list one"},
+                       "config": {"type": "object", "description": "region, description and the field values"}},
+        "required": ["item_index", "service", "config"]}}}, "required": ["entries"]}}}}
+
+
+def _entries_for(bedrock, model_id, items, fields_text):
+    """One model call: turn pending items of ONE calculator service into entries, using the live field list."""
+    prompt = ("Create AWS Pricing Calculator entries for the items below. Use ONLY field IDs, units and option values "
+              "from the field definitions (start from minimalConfig when given; numeric inputs are bare strings, "
+              "quantity fields are {\"value\": \"<n>\", \"unit\": \"<unit id>\"} objects). Fill every quantity from the "
+              "item's numbers (spec, storage_gb, data_gb_month, count), converted to the field's unit. Always set "
+              "config.region and config.description (use the item's description). Call record_entries once.\n\n"
+              f"ITEMS:\n{json.dumps(items)[:12000]}\n\nFIELD DEFINITIONS:\n{fields_text[:30000]}")
+    r = bedrock.converse(modelId=model_id, messages=[{"role": "user", "content": [{"text": prompt}]}],
+                         toolConfig={"tools": [ENTRY_TOOL], "toolChoice": {"any": {}}},
+                         inferenceConfig={"maxTokens": 8000, "temperature": 0})
+    for b in r["output"]["message"]["content"]:
+        tu = b.get("toolUse")
+        if tu and tu.get("name") == "record_entries":
+            e = (tu.get("input") or {}).get("entries") or []
+            return json.loads(e) if isinstance(e, str) else e
+    return []
+
+
+async def _fill_pending(session, bedrock, model_id, pending, log):
+    """Pending items -> calculator entries. Items are grouped by calculator service; each group gets its own live
+    field lookup and model call, so one hard service cannot stop the others."""
+    by_code, unknown = {}, []
+    for n, it in enumerate(pending):
+        it = {**it, "item_index": n}
+        (by_code.setdefault(it["calculator_service"], []) if it.get("calculator_service") else unknown).append(it)
+    if unknown:     # let search_services find the key
+        q = ", ".join(dict.fromkeys(f"{u['kind'].replace('_', ' ')}" for u in unknown))
+        _, stext = await _call(session, "search_services", {"query": q})
+        keys = re.findall(r'"(?:key|serviceCode|service)"\s*:\s*"([A-Za-z0-9]+)"', stext) or re.findall(r"`([A-Za-z0-9]+)`", stext)
+        log.append(f"search for {q}: {keys[:10]}")
+        by_code.setdefault("__search__", []).extend(unknown)
+        search_text = stext
+    jobs = []
+    for code, items in by_code.items():
+        if code == "__search__":
+            jobs.append((items, "Search results (pick the right service key for each item, then use its fields):\n"
+                         + search_text[:8000]))
+            continue
+        is_err, ftext = await _call(session, "get_service_fields", {"service": code})
+        if is_err:
+            log.append(f"fields {code}: error {ftext[:120]}")
+        jobs.append((items, f"Service key: {code}\n{ftext}"))
+    results = await asyncio.gather(*[asyncio.to_thread(_entries_for, bedrock, model_id, items, ftext)
+                                     for items, ftext in jobs], return_exceptions=True)
+    entries = []
+    for (items, _), res in zip(jobs, results):
+        if isinstance(res, Exception):
+            log.append(f"fill {items[0].get('calculator_service') or 'search'} failed: {res}")
+            continue
+        idx = {it["item_index"]: it for it in items}
+        for e in res:
+            it = idx.get(e.get("item_index"))
+            if not it or not isinstance(e.get("config"), dict):
+                continue
+            cfg = e["config"]
+            cfg.setdefault("region", it.get("region"))
+            cfg.setdefault("description", (it.get("description") or it["kind"])[:120])
+            svc = {"service": e.get("service") or it.get("calculator_service"), "group": it.get("group"),
+                   "instance": f"{it['kind']}-{it['item_index']}", "config": cfg}
+            tmpl = e.get("estimateFor") or it.get("calculator_template")
+            if tmpl:
+                svc["estimateFor"] = tmpl
+            entries.append(svc)
+    log.append(f"pending: {len(pending)} items -> {len(entries)} entries")
+    return entries
 
 
 # ---------- deterministic repair from build_estimate validation errors ----------
@@ -363,19 +429,22 @@ async def _build_generic(services, pending, name, bedrock, model_id):
                     services = [x for x in services if _svc_key(x) not in drop_keys]
             if pending:
                 try:
-                    url, _, final = await _agent_extend(session, bedrock, model_id, services, pending, name, log)
+                    extra = await _fill_pending(session, bedrock, model_id, pending, log)
                 except Exception as e:
-                    logger.exception("extend failed")
-                    url, final = None, None
-                    log.append(f"extend failed: {e}")
-                if url:
-                    try:
-                        final_list = json.loads(final) if isinstance(final, str) else (final or [])
-                    except ValueError:
-                        final_list = []
-                    return {"url": url, "attempt": "with-pending", "log": log, "added_pending": True,
-                            "service_count": len(final_list),
-                            "dropped": [d.get("config", {}).get("description") or _svc_key(d) for d in dropped]}
+                    logger.exception("fill pending failed")
+                    extra = []
+                    log.append(f"fill pending failed: {e}")
+                if extra:
+                    url, dropped2, _ = await robust_build(session, services + extra, name, None, model_id, log, "with-pending")
+                    if url:
+                        dk = {_svc_key(d) for d in dropped2}
+                        added = [x for x in extra if _svc_key(x) not in dk]
+                        added_ids = {x["instance"] for x in added}
+                        missing = [p.get("description") or p.get("kind") for n, p in enumerate(pending)
+                                   if f"{p['kind']}-{n}" not in added_ids]
+                        return {"url": url, "attempt": "with-pending", "log": log, "added_pending": not missing,
+                                "not_added": missing, "service_count": len(services) + len(added),
+                                "dropped": [d.get("config", {}).get("description") or _svc_key(d) for d in dropped + dropped2]}
             if base_url:
                 return {"url": base_url, "attempt": "core", "log": log, "added_pending": not pending,
                         "dropped": [d.get("config", {}).get("description") or _svc_key(d) for d in dropped]}

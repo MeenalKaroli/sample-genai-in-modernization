@@ -52,6 +52,10 @@ How to work:
        Upfront) - suggest Reserved 1 year No Upfront for production, because MAP needs optimized pricing (not-optimized
        ARR under 10%); (b) Single-AZ or Multi-AZ (suggest Multi-AZ for production, or match the source: zonal = Single-AZ,
        regional/HA = Multi-AZ); (c) the engine if it is not clear. Put the answers in rds_pricing and rds_deployment.
+   If the source has a data warehouse (BigQuery, Synapse, Snowflake), ask in one question: Athena serverless + S3 data
+   lake (suggested) or Redshift; and the compression assumption when moving to Parquet (suggest 4:1). Put them in
+   analytics_target and compression_ratio. Also confirm the EC2 family: AMD (m6a/r6a/c6a, suggested, cheaper),
+   Intel (m7i/r7i/c7i) or Graviton (m7g/r7g/c7g) - put it in instance_family.
 4. Keep it to about 3-4 short rounds. If the user says "use defaults" or similar, accept defaults for everything not yet answered.
 5. Before starting, show a short bullet summary of all choices and ask "Shall I create the estimate?". When they confirm,
    call start_estimate with all answers (for bills include source_period_months; with databases include rds_pricing
@@ -94,6 +98,10 @@ ANSWER_PROPS = {
                     "description": "Pricing for managed databases (RDS/Aurora), as agreed with the user"},
     "rds_deployment": {"type": "string", "enum": ["single_az", "multi_az"],
                        "description": "Database deployment, as agreed with the user"},
+    "analytics_target": {"type": "string", "enum": ["athena", "redshift"],
+                         "description": "Target for BigQuery / data warehouse workloads"},
+    "compression_ratio": {"type": "number", "description": "Raw-to-Parquet compression assumed for the data lake, e.g. 4"},
+    "instance_family": {"type": "string", "enum": ["amd", "intel", "graviton"]},
     "source_period_months": {"type": "number", "description": "For bills: how many months of usage the file covers, "
                              "as confirmed by the user (the summary shows the detected BILLING PERIOD)."},
     "notes": {"type": "string", "description": "All other assumptions agreed in the chat, in full: service mappings "

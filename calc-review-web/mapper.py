@@ -19,7 +19,40 @@ KINDS = ["ec2", "ebs", "s3", "alb", "nat", "data_transfer", "rds_postgresql", "r
          "aurora_mysql", "elasticache_redis", "msk", "efs", "eks", "emr", "cloudwatch_logs", "vpn", "waf",
          "opensearch", "dynamodb", "lambda", "bedrock", "redshift", "athena", "glue", "kinesis", "cloudfront",
          "route53", "ecs_fargate", "api_gateway", "sqs", "sns", "step_functions", "secrets_manager", "backup",
-         "fsx", "workspaces", "directory_service", "other"]
+         "fsx", "workspaces", "directory_service", "ecr", "firehose", "kms", "prometheus", "public_ipv4", "other"]
+
+# Calculator groups (same layout as a hand-built MAP estimate)
+G_COMPUTE, G_DB, G_ANALYTICS, G_STORAGE, G_NET, G_MON = (
+    "1. Compute and Containers", "2. Database", "3. Analytics", "4. Storage", "5. Networking and Security",
+    "6. Monitoring and Management")
+GROUP_OF = {**{k: G_COMPUTE for k in ("ec2", "ebs", "eks", "ecs_fargate", "lambda", "ecr", "emr")},
+            **{k: G_DB for k in ("rds_postgresql", "rds_mysql", "aurora_postgresql", "aurora_mysql",
+                                 "elasticache_redis", "dynamodb", "opensearch")},
+            **{k: G_ANALYTICS for k in ("athena", "firehose", "redshift", "glue", "kinesis", "msk", "bedrock")},
+            **{k: G_STORAGE for k in ("s3", "efs", "fsx", "backup")},
+            **{k: G_NET for k in ("alb", "nat", "data_transfer", "waf", "vpn", "cloudfront", "route53",
+                                  "secrets_manager", "kms", "public_ipv4", "api_gateway", "directory_service")},
+            **{k: G_MON for k in ("cloudwatch_logs", "prometheus")}}
+
+# Calculator service key + template for kinds the MCP agent fills from live field definitions
+SERVICE_HINT = {
+    "lambda": ("aWSLambda", "lambdaWithFreeTier"), "ecs_fargate": ("awsFargate", "template"),
+    "eks": ("awsEks", "Amazon EKS"), "ecr": ("amazonElasticContainerRegistry", "template_0"),
+    "athena": ("amazonAthena", "Athena"), "firehose": ("amazonKinesisFirehose", "KinesisDataFirehose"),
+    "waf": ("awsWebApplicationFirewall", "awsWaf"), "secrets_manager": ("awsSecretsManager", "awssecretsmanager"),
+    "kms": ("awsKeyManagementService", "kms"), "route53": ("amazonRoute53", "Route53"),
+    "cloudwatch_logs": ("amazonCloudWatch", "CloudWatch"),
+    "prometheus": ("amazonManagedServiceForPrometheus", "prometheusSimple"),
+    "public_ipv4": ("publicIpv4Address", "ipv4publicaddress"),
+    "s3_standard_ia": ("amazonS3StandardInfrequentAccess", "s3StandardInfrequentAccess"),
+    "s3_glacier_deep_archive": ("amazonS3GlacierDeepArhive", "s3GlacierDeepArhive"),
+    "s3_glacier_instant_retrieval": ("", ""), "s3_glacier_flexible_retrieval": ("", ""),
+    "aurora_postgresql": ("amazonAuroraPostgreSQLCompatibleDB", ""), "aurora_mysql": ("amazonAuroraMySQLCompatibleDB", ""),
+    "elasticache_redis": ("amazonElastiCache", ""), "efs": ("amazonElasticFileSystem", ""),
+    "sqs": ("amazonSimpleQueueService", ""), "sns": ("amazonSimpleNotificationService", ""),
+    "cloudfront": ("amazonCloudFront", ""), "api_gateway": ("amazonApiGateway", ""),
+    "step_functions": ("awsStepFunctions", ""), "dynamodb": ("amazonDynamoDB", ""),
+}
 from digest import TABLE_HEADER
 CHUNK = 40
 
@@ -30,20 +63,43 @@ quantities and sizes ARE the target: map each item directly (e.g. "40 Linux VMs 
 
 Rules:
 - Map like-for-like to the closest AWS service. Typical mappings:
-  GCP Compute Engine / Azure VMs -> ec2 (vCPU = core-hours / 730, RAM GiB = GiB-hours / 730; group into a few
-  instance types, e.g. m7i/c7i/r7i or Graviton m7g/c7g/r7g if the user agreed; spot/preemptible -> pricing "spot";
-  committed use / reserved -> Savings Plans per the user's choice).
-  GKE / AKS -> eks (cluster fee) + the node VMs as ec2. Dataproc / HDInsight -> emr (+ ec2 nodes).
-  Persistent Disk / Managed Disks -> ebs (gp3). Cloud Storage / Blob -> s3. Filestore / Azure Files -> efs.
-  Cloud SQL / Azure Database for PostgreSQL|MySQL -> rds_postgresql | rds_mysql (Multi-AZ when source is regional/HA).
+  GCP Compute Engine / Azure VMs (incl. GKE/AKS node VMs) -> ec2. Size from the monthly avg capacity: vCPU =
+  core-hours / 730, RAM GiB = GiB-hours / 730. Pick the family from the RAM:vCPU ratio (about 4 GiB/vCPU -> m, 8 -> r,
+  2 -> c) in answers.instance_family (amd = m6a/r6a/c6a - the default; intel = m7i/r7i/c7i; graviton = m7g/r7g/c7g),
+  prefer 2xlarge/xlarge sizes with a sensible count over one huge instance, and apply headroom. One ec2 item per
+  family+size+region. Spot/preemptible -> pricing "spot"; otherwise answers.prod_pricing (default computeSavings1yr).
+  GKE / AKS -> eks (one cluster per region, spec "N clusters"). Cloud Run services / Container Apps -> ecs_fargate
+  (spec: vCPU per task, GB memory, tasks, hours/day). Cloud Run Functions / Cloud Functions / Azure Functions -> lambda
+  (spec: requests per month, average duration ms, memory MB). Artifact Registry / Container Registry / ACR -> ecr (GB).
+  Dataproc / HDInsight -> emr.
+  Persistent Disk / Managed Disks (all types: SSD, Balanced, Standard) -> ebs gp3: ONE ebs item per region with the
+  total GB (say which source lines it adds up). Disk snapshots -> snapshots on that ebs item (spec), not S3.
+  Cloud Storage / Blob -> s3: ONE item per region per storage class (storage_class: standard, standard_ia,
+  glacier_instant_retrieval, glacier_deep_archive). Nearline -> standard_ia, Coldline -> glacier_instant_retrieval,
+  Archive -> glacier_deep_archive. Put PUT/GET request counts in spec. Machine images / image storage -> add to the
+  region's standard S3 item (do not make separate tiny items).
+  Filestore / Azure Files -> efs.
+  Cloud SQL / Azure Database for PostgreSQL|MySQL -> rds_postgresql | rds_mysql. storage_gb = the provisioned
+  database disk ONLY (Cloud SQL "Storage" GB-month / months). Cloud SQL backups are included in RDS backup storage:
+  never add them as ebs or s3. Choose a Graviton db.r6g/db.m6g class matching vCPU and RAM. Put IOPS (e.g. 12000) in spec
+  when the source shows high disk throughput.
   Memorystore / Azure Cache for Redis -> elasticache_redis. Managed Kafka / Event Hubs Kafka -> msk.
-  Cloud Logging / Log Analytics -> cloudwatch_logs (GB ingested/stored). Cloud NAT -> nat. Cloud Load Balancing /
-  App Gateway -> alb. Cloud VPN -> vpn. Cloud Armor / Azure WAF -> waf. Spanner -> aurora_postgresql or dynamodb (say which).
-  BigQuery -> redshift (Redshift Serverless RPU-hours or provisioned nodes) or athena + s3 (say which).
-  Dataflow / Data Fusion -> glue. Pub/Sub -> sqs/sns or kinesis. Cloud Run / Cloud Functions -> ecs_fargate / lambda.
-  Cloud CDN -> cloudfront. Cloud DNS -> route53. API Gateway / Apigee -> api_gateway. Secret Manager -> secrets_manager.
-  Internet egress -> data_transfer (GB/month). Vertex AI / Gemini / Azure OpenAI -> bedrock ONLY if the user agreed,
-  otherwise exclude.
+  BigQuery / Synapse / Snowflake (answers.analytics_target, default athena):
+    athena: "Analysis" TiB scanned per month -> athena (spec: queries per day and GB scanned per query, after dividing
+    the scanned TiB by answers.compression_ratio, default 4, for Parquet); BigQuery "Active/Long Term Storage" GB ->
+    s3 items (active -> standard, long term -> standard_ia) divided by the compression ratio, in the SAME region as
+    athena; "Streaming Inserts" / Storage Write API -> firehose (GB per month). Never put raw uncompressed warehouse
+    storage on S3.
+    redshift: Redshift Serverless RPU-hours or provisioned nodes (say which).
+  Cloud Logging / Log Analytics -> cloudwatch_logs (GB ingested per month, number of custom metrics in spec).
+  Cloud Monitoring / Managed Prometheus samples -> prometheus (samples per month or active series in spec).
+  Cloud NAT -> nat. Cloud Load Balancing / App Gateway -> alb. Cloud VPN -> vpn. Cloud Armor / Azure WAF -> waf
+  (spec: web ACLs, rules, requests). Static / external IP addresses -> public_ipv4 (count). Cloud KMS / Key Vault keys -> kms
+  (keys, requests). Secret Manager -> secrets_manager (secrets, API calls). Cloud DNS -> route53 (hosted zones, queries).
+  Spanner -> aurora_postgresql or dynamodb (say which). Dataflow / Data Fusion -> glue. Pub/Sub -> sqs/sns or kinesis.
+  Cloud CDN -> cloudfront. API Gateway / Apigee -> api_gateway. Vertex AI / Gemini / Azure OpenAI -> bedrock ONLY if the
+  user agreed, otherwise exclude.
+- Data transfer: ONE data_transfer item per region per transfer_type (add up all egress lines of that region).
 - Exclude (list in "excluded" with reason and source cost) things with no AWS infrastructure equivalent or that
   the user asked to exclude: third-party marketplace subscriptions, support plans, Maps/Geocoding APIs,
   security subscriptions, credits/discounts, zero-cost lines.
@@ -66,8 +122,9 @@ Rules:
   -> 26 x m7i.2xlarge"). Apply the user's headroom/right-sizing choice. Keep the plan to at most ~30 items by grouping.
 - region = the AWS target region the user chose (unless an item clearly runs in another region, e.g. a US workload).
 - Put the source monthly cost of what each item replaces in source_monthly_cost (source currency).
-- For kinds without dedicated fields (elasticache_redis, msk, efs, eks, emr, cloudwatch_logs, vpn, waf, opensearch,
-  dynamodb, lambda, bedrock, aurora_*, other) write the full sizing in "spec" (node type and count, GB, hours, requests...).
+- For kinds without dedicated fields (eks, ecs_fargate, lambda, ecr, athena, firehose, waf, kms, secrets_manager,
+  route53, cloudwatch_logs, prometheus, public_ipv4, elasticache_redis, msk, efs, emr, vpn, opensearch, dynamodb,
+  bedrock, aurora_*, other) write the full MONTHLY sizing in "spec" with numbers (count, GB, requests, hours...).
 """
 
 ITEM = {
@@ -83,6 +140,9 @@ ITEM = {
                                                "instanceSavings1yr", "instanceSavings3yr"]},
         "utilization_pct": {"type": "number", "description": "% of month running (100 = 24/7)"},
         "storage_gb": {"type": "number"},
+        "storage_class": {"type": "string", "enum": ["standard", "standard_ia", "glacier_instant_retrieval",
+                                                       "glacier_flexible_retrieval", "glacier_deep_archive"],
+                          "description": "S3 items only"},
         "multi_az": {"type": "boolean"},
         "db_pricing": {"type": "string", "enum": list(RDS_PRICING_KEYS),
                        "description": "Databases only: pricing agreed with the user (default from answers.rds_pricing)"},
@@ -283,7 +343,7 @@ def _rds(i, code, template, region, desc, answers=None):
     answers = answers or {}
     term, lease, option = RDS_PRICING.get(i.get("db_pricing") or answers.get("rds_pricing") or "ondemand", RDS_PRICING["ondemand"])
     multi = i.get("multi_az")
-    if multi is None and answers.get("rds_deployment"):
+    if answers.get("rds_deployment"):                 # the user's answer wins over the model's guess
         multi = answers["rds_deployment"] == "multi_az"
     row = {
             "Number of Nodes": {"value": str(max(1, int(_n(i.get("count"), 1))))},
@@ -295,11 +355,27 @@ def _rds(i, code, template, region, desc, answers=None):
         row["LeaseContractLength"] = {"value": lease}
         row["PurchaseOption"] = {"value": option}
         row["undefined"] = {"value": {"unit": "100", "selectedId": "%Utilized/Month"}}      # reserved = always on
-    return {"service": code, "estimateFor": template, "group": "Databases", "config": {
+    return {"service": code, "estimateFor": template, "group": G_DB, "config": {
         "region": region, "description": desc,
         "columnFormIPM": {"value": [row]},
         ("storageVolume" if code == "amazonRDSPostgreSQLDB" else "storageType"): "General Purpose-GP3",
         "storageAmount": {"value": str(int(max(20, _n(i.get("storage_gb"), 100)))), "unit": "gb|NA"}}}
+
+
+def s3_group(i):
+    t = f"{i.get('description')} {i.get('source_items')} {i.get('spec')}".lower()
+    return G_ANALYTICS if any(w in t for w in ("bigquery", "data lake", "athena", "warehouse", "synapse")) else G_STORAGE
+
+
+def _with_hint(i):
+    """Tell the MCP agent which calculator service, template and group to use for this item."""
+    i = dict(i)
+    k = i["kind"]
+    key = f"s3_{i.get('storage_class')}" if k == "s3" else k
+    code, tmpl = SERVICE_HINT.get(key, ("", ""))
+    i["calculator_service"], i["calculator_template"] = code, tmpl
+    i["group"] = s3_group(i) if k == "s3" else GROUP_OF.get(k, G_NET if k == "data_transfer" else G_COMPUTE)
+    return i
 
 
 def to_services(p, default_region, answers=None):
@@ -320,27 +396,27 @@ def to_services(p, default_region, answers=None):
                 u = _n(i.get("utilization_pct"), 100)
                 if 0 < u < 100:
                     cfg["utilization"] = str(int(u))
-                services.append({"service": "ec2Enhancement", "group": "Compute", "instance": f"ec2-{n}", "config": cfg})
+                services.append({"service": "ec2Enhancement", "group": G_COMPUTE, "instance": f"ec2-{n}", "config": cfg})
             elif k == "ebs":
-                services.append({"service": "amazonElasticBlockStore", "estimateFor": "elasticBlockStore", "group": "Storage",
+                services.append({"service": "amazonElasticBlockStore", "estimateFor": "elasticBlockStore", "group": G_COMPUTE,
                                  "config": {"region": region, "description": desc, "numberOfInstances": "1",
                                             "durationOfInstanceRuns": {"value": "730", "unit": "hours"},
                                             "storageType": "Storage General Purpose gp3 GB Mo",
                                             "storageAmount": {"value": str(int(max(1, _n(i.get("storage_gb"), 100)))), "unit": "gb|NA"},
                                             "gp3Iops": "3000", "gp3Throughput": {"value": "125", "unit": "mbps"},
                                             "snapshotFrequency": "0"}})
-            elif k == "s3":
-                services.append({"service": "amazonS3Standard", "estimateFor": "s3Standard", "group": "Storage", "config": {
+            elif k == "s3" and (i.get("storage_class") or "standard") == "standard":
+                services.append({"service": "amazonS3Standard", "estimateFor": "s3Standard", "group": s3_group(i), "config": {
                     "region": region, "description": desc,
                     "s3StandardStorageSize": {"value": str(int(max(1, _n(i.get("storage_gb"), 100)))), "unit": "gb|month"}}})
             elif k == "alb":
-                services.append({"service": "applicationLoadBalancer", "group": "Networking", "config": {
+                services.append({"service": "applicationLoadBalancer", "group": G_NET, "config": {
                     "region": region, "description": desc,
                     "numberOfApplicationLoadBalancers": str(max(1, int(_n(i.get("count"), 1)))),
                     "sizeOfDataProcessedForEC2InstanceAndIPAddressTargets": {
                         "value": str(round(max(0.1, _n(i.get("data_gb_month"), 730) / 730), 2)), "unit": "gb|hour"}}})
             elif k == "nat":
-                services.append({"service": "networkAddressTranslationNatGatewayVpc", "group": "Networking", "config": {
+                services.append({"service": "networkAddressTranslationNatGatewayVpc", "group": G_NET, "config": {
                     "region": region, "description": desc,
                     "regionalNatGatewayCount": str(max(1, int(_n(i.get("count"), 1)))), "regionalNatGatewayAzCount": "2",
                     "regionalNatGatewayDataProcessed": {"value": str(int(_n(i.get("data_gb_month"), 100))), "unit": "gb|month"},
@@ -348,7 +424,7 @@ def to_services(p, default_region, answers=None):
             elif k == "data_transfer" and (i.get("transfer_type") or "internet_out") in ("internet_out", "intra_region"):
                 gb = str(int(_n(i.get("data_gb_month"), 0)))
                 intra = (i.get("transfer_type") == "intra_region")
-                services.append({"service": "aWSDataTransfer", "estimateFor": "awsDatatransfer", "group": "Networking", "config": {
+                services.append({"service": "aWSDataTransfer", "estimateFor": "awsDatatransfer", "group": G_NET, "config": {
                     "region": region, "description": desc, "dataTransfer": {"value": [
                         {"entryType": "INBOUND", "value": "0", "unit": "gb_month", "fromRegion": "External"},
                         {"entryType": "OUTBOUND", "value": "0" if intra else gb, "unit": "gb_month", "toRegion": "External"},
@@ -358,10 +434,10 @@ def to_services(p, default_region, answers=None):
             elif k == "rds_mysql":
                 services.append(_rds(i, "amazonRDSMySQLDB", "mySQLDB", region, desc, answers))
             else:
-                pending.append(i)
+                pending.append(_with_hint(i))
         except Exception as e:      # malformed item -> let the agent handle it
             logger.warning("convert %s failed: %s", k, e)
-            pending.append(i)
+            pending.append(_with_hint(i))
     return services, pending
 
 

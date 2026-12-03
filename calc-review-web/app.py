@@ -113,8 +113,32 @@ def _put_job(job, data):
     )
 
 
+UNPRICED_MSG = """### Review is waiting for prices
+
+This calculator estimate was saved by the tool, so it does not contain prices yet (the AWS calculator works out prices
+in the browser). Reviewing it now would show **$0 for every service** and wrongly say that nothing is MAP eligible.
+
+**To get the review (one minute):**
+1. Open the calculator link above.
+2. Wait for the prices to appear. If you see an **Update estimate** button, click it.
+3. Click **Share**, then **Agree and continue**, then **Copy public link**.
+4. Paste that new link in the chat (for example: "review this link ..."). The full review and MAP check will run on it.
+"""
+
+
+def _is_unpriced(url):
+    """True when the saved estimate has services but no costs (typical for MCP-built estimates)."""
+    try:
+        raw = CalcReviewAnalyzer().analyze_url(url).get("raw_services") or []
+    except Exception:
+        return False
+    return bool(raw) and not any(float(r.get("monthly_cost") or 0) for r in raw)
+
+
 def run_review(url):
     """Agent loop: model decides to call the analyzer tool, then writes the 3-tab report."""
+    if _is_unpriced(url):
+        return UNPRICED_MSG
     messages = [{"role": "user", "content": [{"text": f"Review this AWS Pricing Calculator estimate: {url}"}]}]
     for _ in range(6):
         r = bedrock.converse(
@@ -239,14 +263,16 @@ def _plan_vs_calculator(url, services, pending):
                [p.get("description") or p.get("kind") for p in pending]
     missing = list(dict.fromkeys(d for d in intended if d and d.lower()[:40] not in found))
     total = sum(float(r.get("monthly_cost") or 0) for r in raw)
+    cost_txt = f"USD {total:,.2f}/month" if total else "prices not saved yet (open the link to see them)"
     lines = ["", "", "### Plan vs calculator (read back from the saved estimate)", "",
-             f"**{len(raw)} line items in the calculator, USD {total:,.2f}/month.** "
+             f"**{len(raw)} line items in the calculator, {cost_txt}.** "
              + ("✅ Every planned item is present." if not missing else
                 f"⚠️ {len(missing)} planned item(s) not found in the calculator: " + "; ".join(map(esc, missing[:15]))),
              "", "| Service | Region | Description | Configuration | USD / month |", "|---|---|---|---|---|"]
     for r in sorted(raw, key=lambda r: -float(r.get("monthly_cost") or 0))[:60]:
         lines.append(f"| {esc(r.get('service_name'))} | {esc(r.get('region'))} | {esc(r.get('description'))[:60]} | "
-                     f"{esc(r.get('config_summary'))[:140]} | {float(r.get('monthly_cost') or 0):,.2f} |")
+                     f"{esc(r.get('config_summary'))[:140]} | "
+                     + (f"{float(r.get('monthly_cost') or 0):,.2f} |" if total else "- |"))
     return "\n".join(lines)
 
 
@@ -270,7 +296,7 @@ def _generic_worker(job, started, answers, d, event):
     for note in [l for l in (est.get("log") or []) if str(l).startswith("NOTE:")]:
         table += "\n\n**" + note[5:].strip() + "**"
     if pending and not est.get("added_pending"):
-        names = ", ".join(f"{i.get('kind')} ({i.get('description')})" for i in pending)
+        names = ", ".join(map(str, est.get("not_added") or [f"{i.get('kind')} ({i.get('description')})" for i in pending]))
         table += f"\n\n**Not added to the calculator automatically (add manually):** {names}"
     url = est["url"]
     _put_job(job, {"status": "running", "stage": "Checking the calculator against the plan", "started": started,
