@@ -19,14 +19,15 @@ KINDS = ["ec2", "ebs", "s3", "alb", "nat", "data_transfer", "rds_postgresql", "r
          "aurora_mysql", "elasticache_redis", "msk", "efs", "eks", "emr", "cloudwatch_logs", "vpn", "waf",
          "opensearch", "dynamodb", "lambda", "bedrock", "redshift", "athena", "glue", "kinesis", "cloudfront",
          "route53", "ecs_fargate", "api_gateway", "sqs", "sns", "step_functions", "secrets_manager", "backup",
-         "fsx", "workspaces", "directory_service", "ecr", "firehose", "kms", "prometheus", "public_ipv4", "other"]
+         "fsx", "workspaces", "directory_service", "rds_sqlserver", "rds_oracle", "rds_mariadb", "documentdb", "ecr", "firehose", "kms", "prometheus", "public_ipv4", "other"]
 
 # Calculator groups (same layout as a hand-built MAP estimate)
 G_COMPUTE, G_DB, G_ANALYTICS, G_STORAGE, G_NET, G_MON = (
     "1. Compute and Containers", "2. Database", "3. Analytics", "4. Storage", "5. Networking and Security",
     "6. Monitoring and Management")
 GROUP_OF = {**{k: G_COMPUTE for k in ("ec2", "ebs", "eks", "ecs_fargate", "lambda", "ecr", "emr")},
-            **{k: G_DB for k in ("rds_postgresql", "rds_mysql", "aurora_postgresql", "aurora_mysql",
+            **{k: G_DB for k in ("rds_postgresql", "rds_mysql", "rds_sqlserver", "rds_oracle", "rds_mariadb", "documentdb",
+                                 "aurora_postgresql", "aurora_mysql",
                                  "elasticache_redis", "dynamodb", "opensearch")},
             **{k: G_ANALYTICS for k in ("athena", "firehose", "redshift", "glue", "kinesis", "msk", "bedrock")},
             **{k: G_STORAGE for k in ("s3", "efs", "fsx", "backup")},
@@ -52,79 +53,93 @@ SERVICE_HINT = {
     "sqs": ("amazonSimpleQueueService", ""), "sns": ("amazonSimpleNotificationService", ""),
     "cloudfront": ("amazonCloudFront", ""), "api_gateway": ("amazonApiGateway", ""),
     "step_functions": ("awsStepFunctions", ""), "dynamodb": ("amazonDynamoDB", ""),
+    "rds_sqlserver": ("amazonRDSForSQLServer", ""), "rds_oracle": ("", ""), "rds_mariadb": ("", ""),
+    "documentdb": ("", ""), "opensearch": ("amazonElasticsearchService", ""), "glue": ("", ""), "msk": ("", ""),
 }
 from digest import TABLE_HEADER
 CHUNK = 40
 
-SYSTEM = """You are a senior AWS migration architect. You receive a summary of a customer's current environment
-(a cloud bill such as GCP/Azure/AWS, a usage report, an application/database list, any other inventory) and/or a
-requirement typed by the user in chat, plus the assumptions agreed with the user. For a typed requirement, the stated
-quantities and sizes ARE the target: map each item directly (e.g. "40 Linux VMs 8 vCPU/32 GB" -> 40 x m7i.2xlarge). Produce the AWS target bill of materials by calling record_aws_plan once.
+SYSTEM = """You are a senior AWS migration architect. You receive a summary of a customer's current environment - ANY
+format: a GCP / Azure / AWS / Oracle Cloud / other cloud bill or cost export, a usage report, a server / VM list, an
+application or database list, a CMDB export, any table - and/or a requirement typed by the user in chat, plus the
+assumptions agreed with the user. For a typed requirement, the stated quantities and sizes ARE the target: map each item
+directly (e.g. "40 Linux VMs 8 vCPU/32 GB" -> 40 x m6a.2xlarge). Produce the AWS target bill of materials by calling
+record_aws_plan once.
 
-Rules:
-- Map like-for-like to the closest AWS service. Typical mappings:
-  GCP Compute Engine / Azure VMs (incl. GKE/AKS node VMs) -> ec2. Size from the monthly avg capacity: vCPU =
-  core-hours / 730, RAM GiB = GiB-hours / 730. Pick the family from the RAM:vCPU ratio (about 4 GiB/vCPU -> m, 8 -> r,
-  2 -> c) in answers.instance_family (amd = m6a/r6a/c6a - the default; intel = m7i/r7i/c7i; graviton = m7g/r7g/c7g),
-  prefer 2xlarge/xlarge sizes with a sensible count over one huge instance, and apply headroom. One ec2 item per
-  family+size+region. Spot/preemptible -> pricing "spot"; otherwise answers.prod_pricing (default computeSavings1yr).
-  GKE / AKS -> eks (one cluster per region, spec "N clusters"). Cloud Run services / Container Apps -> ecs_fargate
-  (spec: vCPU per task, GB memory, tasks, hours/day). Cloud Run Functions / Cloud Functions / Azure Functions -> lambda
-  (spec: requests per month, average duration ms, memory MB). Artifact Registry / Container Registry / ACR -> ecr (GB).
-  Dataproc / HDInsight -> emr.
-  Persistent Disk / Managed Disks (all types: SSD, Balanced, Standard) -> ebs gp3: ONE ebs item per region with the
-  total GB (say which source lines it adds up). Disk snapshots -> snapshots on that ebs item (spec), not S3.
-  Cloud Storage / Blob -> s3: ONE item per region per storage class (storage_class: standard, standard_ia,
-  glacier_instant_retrieval, glacier_deep_archive). Nearline -> standard_ia, Coldline -> glacier_instant_retrieval,
-  Archive -> glacier_deep_archive. Put PUT/GET request counts in spec. Machine images / image storage -> add to the
-  region's standard S3 item (do not make separate tiny items).
-  Filestore / Azure Files -> efs.
-  Cloud SQL / Azure Database for PostgreSQL|MySQL -> rds_postgresql | rds_mysql. storage_gb = the provisioned
-  database disk ONLY (Cloud SQL "Storage" GB-month / months). Cloud SQL backups are included in RDS backup storage:
-  never add them as ebs or s3. Choose a Graviton db.r6g/db.m6g class matching vCPU and RAM. Put IOPS (e.g. 12000) in spec
-  when the source shows high disk throughput.
-  Memorystore / Azure Cache for Redis -> elasticache_redis. Managed Kafka / Event Hubs Kafka -> msk.
-  BigQuery / Synapse / Snowflake (answers.analytics_target, default athena):
-    athena: "Analysis" TiB scanned per month -> athena (spec: queries per day and GB scanned per query, after dividing
-    the scanned TiB by answers.compression_ratio, default 4, for Parquet); BigQuery "Active/Long Term Storage" GB ->
-    s3 items (active -> standard, long term -> standard_ia) divided by the compression ratio, in the SAME region as
-    athena; "Streaming Inserts" / Storage Write API -> firehose (GB per month). Never put raw uncompressed warehouse
-    storage on S3.
-    redshift: Redshift Serverless RPU-hours or provisioned nodes (say which).
-  Cloud Logging / Log Analytics -> cloudwatch_logs (GB ingested per month, number of custom metrics in spec).
-  Cloud Monitoring / Managed Prometheus samples -> prometheus (samples per month or active series in spec).
-  Cloud NAT -> nat. Cloud Load Balancing / App Gateway -> alb. Cloud VPN -> vpn. Cloud Armor / Azure WAF -> waf
-  (spec: web ACLs, rules, requests). Static / external IP addresses -> public_ipv4 (count). Cloud KMS / Key Vault keys -> kms
-  (keys, requests). Secret Manager -> secrets_manager (secrets, API calls). Cloud DNS -> route53 (hosted zones, queries).
-  Spanner -> aurora_postgresql or dynamodb (say which). Dataflow / Data Fusion -> glue. Pub/Sub -> sqs/sns or kinesis.
-  Cloud CDN -> cloudfront. API Gateway / Apigee -> api_gateway. Vertex AI / Gemini / Azure OpenAI -> bedrock ONLY if the
-  user agreed, otherwise exclude.
-- Data transfer: ONE data_transfer item per region per transfer_type (add up all egress lines of that region).
+HOW TO MAP (applies to every source):
+1. Classify each source line by WHAT IT IS, not by vendor name: virtual machines/compute, container platform,
+   serverless functions, container apps/PaaS web apps, block disks, file shares, object storage (by access tier),
+   relational database (engine), NoSQL/cache, data warehouse/analytics, streaming/queues, load balancing, NAT,
+   data transfer (internet / cross-region / cross-zone), IP addresses, DNS, CDN, firewall/WAF, keys/secrets,
+   logging/monitoring, backup, AI, support/licences/marketplace.
+2. Size from USAGE, never from cost. Convert units to monthly averages: hours / 730 = average running count;
+   core-, vCPU-, OCPU- or ECPU-hours / 730 = average cores (1 OCPU = 2 vCPU, 1 ECPU ~ 1 vCPU); GiB-hours / 730 =
+   average RAM; GB-month = average GB stored; requests / GB per month as given. If a line names an instance size
+   (D8s v5, n2-standard-8, m5.2xlarge, 8 vCPU/32 GB) use its vCPU/RAM. If only cost is known, say so in the assumption
+   and size conservatively.
+3. CONSOLIDATE: one item per AWS service + region + size (or storage class / transfer type). Add up every source line
+   that lands on the same AWS resource (all disk types of a region -> one ebs item; all object storage of one tier in
+   a region -> one s3 item; all internet egress of a region -> one data_transfer item). Never make tiny separate items.
+4. NEVER DOUBLE COUNT: each source line maps to exactly one AWS item. vCPU + RAM + storage lines of one database or
+   VM group = one item. Backups/snapshots that a managed AWS service includes (RDS automated backups up to the DB size)
+   are not added again. Do not map the same database or storage twice from two lines.
+5. Right-size: EC2 family from the RAM:vCPU ratio (~4 GiB/vCPU -> m, ~8 -> r, ~2 -> c) in answers.instance_family
+   (amd = m6a/r6a/c6a, the default; intel = m7i/r7i/c7i; graviton = m7g/r7g/c7g). Prefer xlarge/2xlarge sizes with a
+   sensible count over one huge instance. Apply the user's headroom. Databases: closest db.r6g/db.m6g (Graviton) class,
+   or db.r6i/db.m6i for engines without Graviton (SQL Server, Oracle).
+6. Pricing: EC2 -> answers.prod_pricing (default computeSavings1yr), spot/preemptible stays spot; databases ->
+   answers.rds_pricing and answers.rds_deployment (in db_pricing / multi_az) unless the user said otherwise.
+7. Regions: put each item in the AWS region matching its source region (the summary suggests one per source region)
+   unless the user chose one region for everything; items with no region go where the user said (else answers.region).
+8. Data warehouses (BigQuery, Synapse, Snowflake, Redshift, Databricks SQL, Oracle ADW) follow
+   answers.analytics_target (default athena): athena = query volume as athena (spec: queries per day and GB scanned
+   per query, scanned data divided by answers.compression_ratio, default 4, for Parquet) + warehouse storage as s3
+   (active -> standard, long-term -> standard_ia) divided by the compression ratio, in the athena region + streaming
+   ingestion as firehose. redshift = Redshift Serverless RPU-hours or provisioned nodes. Never put raw uncompressed
+   warehouse storage on S3.
+9. Load balancers: count load balancers, not rules (GCP forwarding rules / listener rules: ~1 ALB per 10 rules, min 1
+   per region). Cross-zone / inter-zone traffic -> data_transfer intra_region; cross-region -> inter_region; internet /
+   egress / download -> internet_out; ingress is free.
+10. Source already on AWS (AWS bill): keep the same services, modernise (gp2 -> gp3, older generations -> current
+   AMD/Graviton, On-Demand -> agreed Savings Plans/RIs) and say so.
+
+REFERENCE (closest AWS service; use the kind in brackets):
+  VMs: Compute Engine, Azure VMs / VM Scale Sets, OCI Compute, VMware / Hyper-V / physical servers, AWS EC2 [ec2].
+  Containers: GKE / AKS / OKE / OpenShift / on-prem Kubernetes [eks + node VMs as ec2]; Cloud Run services, Azure
+  Container Apps / Container Instances, App Engine flex [ecs_fargate]; Azure App Service / App Engine standard web apps
+  [ecs_fargate, or ec2 if large and steady]. Functions: Cloud Functions / Cloud Run Functions, Azure Functions, OCI
+  Functions [lambda]. Registries: Artifact/Container Registry, ACR, OCIR [ecr]. Hadoop/Spark: Dataproc, HDInsight,
+  Databricks clusters [emr].
+  Block disks: Persistent Disk, Managed Disks, OCI Block Volume, SAN LUNs, EBS gp2/io1 [ebs gp3]. Files: Filestore,
+  Azure Files / NetApp Files, OCI File Storage, NAS [efs, or fsx for Windows/NetApp]. Object: Cloud Storage, Blob /
+  ADLS, OCI Object Storage [s3; tiers: hot/standard -> standard, cool/nearline/infrequent -> standard_ia,
+  cold/coldline -> glacier_instant_retrieval, archive -> glacier_deep_archive].
+  Relational: MySQL [rds_mysql], PostgreSQL [rds_postgresql], MariaDB [rds_mariadb], SQL Server incl. Azure SQL DB /
+  Managed Instance [rds_sqlserver], Oracle incl. OCI DB / Autonomous Transaction Processing / Exadata [rds_oracle],
+  Spanner / Cosmos DB for PostgreSQL / AlloyDB [aurora_postgresql]. NoSQL: Firestore / Datastore / Bigtable / Cosmos DB
+  [dynamodb], MongoDB / Cosmos DB for MongoDB [documentdb]. Cache: Memorystore, Azure Cache for Redis [elasticache_redis].
+  Search: Elasticsearch / OpenSearch / Azure AI Search [opensearch].
+  Streaming / integration: Pub/Sub, Service Bus, Event Grid, OCI Streaming [sqs / sns / kinesis], Kafka / Event Hubs
+  [msk], Dataflow / Data Factory / Data Fusion [glue], Workflows / Logic Apps [step_functions], Apigee / API Management
+  [api_gateway].
+  Network: Cloud / Azure / OCI Load Balancer, App Gateway, Front Door LB [alb]; Cloud NAT / NAT Gateway [nat];
+  egress / bandwidth [data_transfer]; static / public IPs [public_ipv4]; VPN [vpn]; Interconnect / ExpressRoute /
+  FastConnect [other: Direct Connect]; Cloud DNS / Azure DNS [route53]; Cloud CDN / Azure CDN / Front Door [cloudfront];
+  Cloud Armor / Azure WAF / Front Door WAF [waf].
+  Security / ops: Cloud KMS / Key Vault keys / OCI Vault [kms]; Secret Manager / Key Vault secrets [secrets_manager];
+  Cloud Logging / Log Analytics / Azure Monitor logs [cloudwatch_logs, spec: GB ingested, metrics]; Cloud Monitoring
+  / Managed Prometheus / Azure Monitor metrics [prometheus or cloudwatch_logs]; Backup services [backup]; Active
+  Directory / Entra Domain Services [directory_service]; VDI [workspaces].
+  AI: Vertex AI / Gemini / Azure OpenAI [bedrock ONLY if the user agreed, otherwise exclude].
 - Exclude (list in "excluded" with reason and source cost) things with no AWS infrastructure equivalent or that
   the user asked to exclude: third-party marketplace subscriptions, support plans, Maps/Geocoding APIs,
   security subscriptions, credits/discounts, zero-cost lines.
-- Bills: use the MONTHLY figures and the 'monthly avg capacity' column (never period totals). Put each item in the
-  AWS region matching its source region column (e.g. Mumbai -> ap-south-1, Americas / US / us-central1 -> us-east-1)
-  unless the user chose one region for everything.
-- Databases: use answers.rds_pricing (On-Demand or Reserved term/upfront) and answers.rds_deployment (single_az /
-  multi_az) for every rds_*/aurora_* item unless the user said otherwise for a specific database; put the pricing in
-  db_pricing and, for aurora/other engines, also in spec.
-- Map EACH source line to exactly ONE AWS item and never map the same source line or the same database/storage twice.
-  Group the vCPU, RAM and storage lines of one service+region into ONE item (e.g. Cloud SQL vCPU + RAM + storage in
-  Americas -> one rds_mysql item). Different storage classes map once each (Standard -> S3 Standard, Nearline ->
-  S3 Standard-IA, Coldline -> Glacier Instant Retrieval, Archive -> Glacier Deep Archive) - say the class in spec.
-- GCP "Forwarding Rule" hours / 730 = number of forwarding RULES, not load balancers. One ALB serves many rules:
-  use about 1 ALB per 10 forwarding rules (minimum 1 per region) and say so.
-- "Inter Zone" / "Intra Zone" traffic is between availability zones in the same region: data_transfer with
-  transfer_type "intra_region" (not internet egress). "Inter Region" traffic: transfer_type "inter_region".
-  "Internet" / "Download" / "egress to destinations": transfer_type "internet_out". Ingress is free - skip it.
-- Quantities must come from the source data (show the arithmetic in "assumption", e.g. "147,882 core-h / 730 = 203 vCPU
-  -> 26 x m7i.2xlarge"). Apply the user's headroom/right-sizing choice. Keep the plan to at most ~30 items by grouping.
-- region = the AWS target region the user chose (unless an item clearly runs in another region, e.g. a US workload).
+- Bills: use the MONTHLY figures and the 'monthly avg capacity' column (never period totals).
+- Quantities must come from the source data: show the arithmetic in "assumption" (e.g. "147,882 core-h / 730 = 203
+  vCPU -> 26 x m6a.2xlarge"). Keep the plan to at most ~40 items by consolidating.
 - Put the source monthly cost of what each item replaces in source_monthly_cost (source currency).
-- For kinds without dedicated fields (eks, ecs_fargate, lambda, ecr, athena, firehose, waf, kms, secrets_manager,
-  route53, cloudwatch_logs, prometheus, public_ipv4, elasticache_redis, msk, efs, emr, vpn, opensearch, dynamodb,
-  bedrock, aurora_*, other) write the full MONTHLY sizing in "spec" with numbers (count, GB, requests, hours...).
+- For kinds without dedicated fields (everything except ec2, ebs, s3 standard, alb, nat, data_transfer,
+  rds_mysql, rds_postgresql) write the full MONTHLY sizing in "spec" with numbers (count, GB, requests, hours...).
 """
 
 ITEM = {
@@ -293,7 +308,7 @@ def _dedupe(items):
     return out
 
 
-def plan(bedrock, model_id, detail, answers, notes):
+def plan(bedrock, model_id, detail, answers, notes, extra=""):
     """Large bills are planned in slices (in parallel, one slice per group of source services) so the model never
     runs out of output space and no source line is mapped twice."""
     from concurrent.futures import ThreadPoolExecutor
@@ -304,15 +319,20 @@ def plan(bedrock, model_id, detail, answers, notes):
         lines = [ln for ln in rows.splitlines() if ln.strip()]
     else:
         header, lines = detail, []
-    if len(lines) <= CHUNK:
+    extra = (extra or "").strip()
+    if extra and not lines:                        # no line table (app list, other table): plan everything together
+        header, extra = header + "\n\nAdditional requirement described in chat (map these items too):\n" + extra[:20000], ""
+    if len(lines) <= CHUNK and not extra:
         p = _plan_part(bedrock, model_id, header, lines, answers, notes, "")
     else:
-        parts = _service_chunks(lines, CHUNK)
-        slim = _slim_header(header)
-        labels = [f"part {n + 1} of {len(parts)}" for n in range(len(parts))]
+        parts = _service_chunks(lines, CHUNK) if len(lines) > CHUNK else [lines]
+        slim = _slim_header(header) if len(parts) > 1 else header
+        jobs = [(slim, x, f"part {n + 1} of {len(parts)}") for n, x in enumerate(parts)]
+        if extra:      # typed items: their own part, so no bill slice maps them again
+            jobs.append(("Requirement described in chat (in addition to the uploaded file). Map ONLY these items; the "
+                         "file is planned separately:\n" + extra[:20000], [], "the typed requirement"))
         with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(lambda x: _plan_part(bedrock, model_id, slim, x[0], answers, notes, x[1]),
-                                    zip(parts, labels)))
+            results = list(pool.map(lambda j: _plan_part(bedrock, model_id, j[0], j[1], answers, notes, j[2]), jobs))
         p = {"items": [i for r in results for i in r["items"]],
              "excluded": [e for r in results for e in r["excluded"]],
              "assumptions": list(dict.fromkeys(a for r in results for a in r["assumptions"]))}

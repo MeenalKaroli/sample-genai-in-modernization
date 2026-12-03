@@ -212,7 +212,7 @@ def _estimate_worker(event):
                                for x in servers if not x['template'] and (x['powered_on'] or answers.get('include_powered_off')))[:40000]
                            + "\n\nAdditional requirement described in chat:\n" + req}
         else:
-            d = {**d, "detail": d["detail"] + "\n\nAdditional requirement described in chat:\n" + req}
+            d = {**d, "extra_req": req}          # planned as its own part, never mixed into the bill lines
         return _generic_worker(job, started, answers, d, event)
     kind, servers = sizing.parse_inventory(data, filename)
     a = sizing.merge_answers(answers)
@@ -282,7 +282,8 @@ def _generic_worker(job, started, answers, d, event):
     notes = str(answers.get("notes") or "")[:4000]
     answers = {k: v for k, v in answers.items() if k != "requirements"}
     _put_job(job, {"status": "running", "stage": "AI is mapping the inventory to AWS services", "started": started})
-    p = mapper.plan(bedrock, MODEL_ID, d["detail"], {k: v for k, v in answers.items() if k != "notes"}, notes)
+    p = mapper.plan(bedrock, MODEL_ID, d["detail"], {k: v for k, v in answers.items() if k != "notes"}, notes,
+                    extra=d.get("extra_req") or "")
     services, pending = mapper.to_services(p, a["region"], answers)
     table = mapper.mapping_markdown(p, d["summary"], d.get("currency"))
     _put_job(job, {"status": "running", "started": started, "sizing": table,

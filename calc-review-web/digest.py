@@ -103,9 +103,14 @@ def _fmt(n):
     return f"{n:.4g}"
 
 
+_HOUR_RX = re.compile(r"hour|\bhrs?\b|\bhr\b|-hrs?\b|\bh\b")
+_MONTH_RX = re.compile(r"month|\bmo\b|-mo\b|\bmos\b|/mo\b")
+_SECOND_RX = re.compile(r"second|\bsec\b|\bs\b")
+
+
 def _hourly_unit(unit):
     u = (unit or "").lower()
-    return "hour" in u and "month" not in u
+    return bool(_HOUR_RX.search(u)) and not _MONTH_RX.search(u)
 
 
 REGION_HINTS = [   # (pattern, group to return: 1 = the captured name, 0 = the whole match)
@@ -133,9 +138,51 @@ def region_hint(sku, region_col=""):
     return ""
 
 
+# Azure, Oracle Cloud, more GCP and plain city names -> AWS region (normalised: lower case, no spaces/dashes)
+OTHER_REGION_TO_AWS = {
+    # Azure
+    "centralindia": "ap-south-1", "westindia": "ap-south-1", "southindia": "ap-south-2", "jioindiawest": "ap-south-1",
+    "eastus": "us-east-1", "eastus2": "us-east-2", "centralus": "us-east-2", "northcentralus": "us-east-2",
+    "southcentralus": "us-east-2", "westus": "us-west-1", "westus2": "us-west-2", "westus3": "us-west-2",
+    "canadacentral": "ca-central-1", "brazilsouth": "sa-east-1", "westeurope": "eu-west-1", "northeurope": "eu-west-1",
+    "uksouth": "eu-west-2", "ukwest": "eu-west-2", "francecentral": "eu-west-3", "germanywestcentral": "eu-central-1",
+    "swedencentral": "eu-north-1", "switzerlandnorth": "eu-central-2", "italynorth": "eu-south-1",
+    "southeastasia": "ap-southeast-1", "eastasia": "ap-east-1", "japaneast": "ap-northeast-1", "japanwest": "ap-northeast-3",
+    "koreacentral": "ap-northeast-2", "australiaeast": "ap-southeast-2", "australiasoutheast": "ap-southeast-4",
+    "uaenorth": "me-central-1", "qatarcentral": "me-central-1", "southafricanorth": "af-south-1",
+    "indonesiacentral": "ap-southeast-3", "malaysiawest": "ap-southeast-5",
+    # Oracle Cloud
+    "apmumbai1": "ap-south-1", "aphyderabad1": "ap-south-2", "usashburn1": "us-east-1", "usphoenix1": "us-west-2",
+    "apsingapore1": "ap-southeast-1", "aptokyo1": "ap-northeast-1", "apsydney1": "ap-southeast-2",
+    "eufrankfurt1": "eu-central-1", "uklondon1": "eu-west-2", "medubai1": "me-central-1",
+    # more GCP
+    "asiaeast1": "ap-east-1", "asianortheast1": "ap-northeast-1", "asiasoutheast2": "ap-southeast-3",
+    "australiasoutheast1": "ap-southeast-2", "europewest1": "eu-west-1", "europewest2": "eu-west-2",
+    "europewest3": "eu-central-1", "europewest4": "eu-west-1", "uswest2": "us-west-2", "useast1": "us-east-1",
+    "useast5": "us-east-2", "mecentral1": "me-central-1",
+    # plain names
+    "hyderabad": "ap-south-2", "chennai": "ap-south-2", "pune": "ap-south-1", "bangalore": "ap-south-1",
+    "bengaluru": "ap-south-1", "india": "ap-south-1", "dubai": "me-central-1", "uae": "me-central-1",
+    "jakarta": "ap-southeast-3", "seoul": "ap-northeast-2", "hongkong": "ap-east-1", "ireland": "eu-west-1",
+    "paris": "eu-west-3", "stockholm": "eu-north-1", "ohio": "us-east-2", "california": "us-west-1",
+    "canada": "ca-central-1", "saopaulo": "sa-east-1", "capetown": "af-south-1", "bahrain": "me-south-1",
+}
+AWS_REGION_RX = re.compile(r"^(us|eu|ap|sa|ca|me|af|il|mx)-(north|south|east|west|central|northeast|southeast|northwest|southwest)-\d$")
+
+
 def aws_region_for(hint):
     h = (hint or "").lower().replace(" multi-region", "").replace(" multiregion", "").replace(" regional", "").strip()
-    return GCP_REGION_TO_AWS.get(h, "")
+    if AWS_REGION_RX.match(h):                     # already an AWS region (AWS bills)
+        return h
+    if h in GCP_REGION_TO_AWS:
+        return GCP_REGION_TO_AWS[h]
+    key = re.sub(r"[^a-z0-9]", "", h)
+    if key in OTHER_REGION_TO_AWS:
+        return OTHER_REGION_TO_AWS[key]
+    for name, reg in OTHER_REGION_TO_AWS.items():  # e.g. "Central India (Pune)" or "azure-centralindia"
+        if len(name) > 4 and name in key:
+            return reg
+    return ""
 
 
 def detect_period(starts, ends, filename, today=None):
@@ -158,6 +205,8 @@ def detect_period(starts, ends, filename, today=None):
             d1, d2, src = _dt.date(*map(int, m[0])), _dt.date(*map(int, m[-1])), "dates in the file name"
         except ValueError:
             d1 = d2 = None
+    if starts and not ends:            # exports with one date column (Azure "Date", daily rows)
+        ends = starts
     if not d1 and starts and ends:
         ps = sorted(d for d in map(parse, starts) if d)
         pe = sorted(d for d in map(parse, ends) if d)
@@ -177,12 +226,12 @@ def detect_period(starts, ends, filename, today=None):
 def _monthly_units(usage, unit, months):
     """Average monthly figure for capacity-type units (vCPU, GiB RAM, GiB stored)."""
     u = (unit or "").lower()
-    if "second" in u:
-        return usage / 3600 / HOURS_PER_MONTH / months
-    if "hour" in u and "month" not in u:
-        return usage / HOURS_PER_MONTH / months
-    if "month" in u:
+    if _MONTH_RX.search(u):                                   # GB-Mo, GB Months, 1 GB/Month
         return usage / months
+    if _SECOND_RX.search(u) and not _HOUR_RX.search(u):
+        return usage / 3600 / HOURS_PER_MONTH / months
+    if _HOUR_RX.search(u):                                    # Hrs, 1 Hour, OCPU Hours, ByteHrs handled as month above
+        return usage / HOURS_PER_MONTH / months
     return None
 
 

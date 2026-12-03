@@ -36,11 +36,15 @@ How to work:
    (1 Sep to 2 Dec), so I'll size from monthly averages, correct?"). If it says unknown, ask how many months it covers.
    This matters because every size is calculated from it. Then show the cost split by source region and ask which AWS
    region each should map to (default: Mumbai -> ap-south-1, Americas/US -> us-east-1) and where the services with no
-   region in the bill (e.g. BigQuery, Cloud Run Functions) should go.
+   region in the bill (global services such as a data warehouse, functions, DNS or CDN) should go.
+   For an APPLICATION / DATABASE LIST or any table WITHOUT sizes (no vCPU, RAM, GB or usage), propose a standard size
+   per tier and environment (e.g. prod web = 2 x m6a.large behind an ALB, prod DB = db.r6g.large Multi-AZ with the
+   listed GB, non-prod = half size, office hours), show it as a short table and ask the user to confirm or correct.
+   Put the agreed sizes in "requirements" so the estimate uses them.
    For a CLOUD BILL / USAGE REPORT / OTHER TABLE also ask about: target AWS region (default: same geography as the source,
    e.g. Mumbai ap-south-1 for asia-south1/Mumbai); like-for-like vs right-sized (e.g. 20% headroom or 10-20% lower);
    commitments (map committed-use/reserved to Savings Plans 1yr/3yr? default Compute Savings Plan 3yr for committed
-   workloads, On-Demand for the rest; keep spot/preemptible as Spot?); Graviton (ARM) instances where possible (default no);
+   workloads, On-Demand for the rest; keep spot/preemptible as Spot?); EC2 family (AMD default, Intel or Graviton);
    managed databases HA (Multi-AZ when the source is regional/HA); AI/ML usage like Vertex AI, Gemini or Azure OpenAI ->
    Amazon Bedrock equivalent or exclude (default exclude, mention it separately); third-party marketplace, support,
    Maps/Geocoding APIs and security subscriptions (default exclude); workloads in other regions (e.g. US) keep in a
