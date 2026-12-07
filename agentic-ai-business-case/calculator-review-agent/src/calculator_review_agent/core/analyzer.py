@@ -17,6 +17,7 @@ import requests
 
 from .constants import (
     ALWAYS_EXCLUDE_DT_SERVICES,
+    ALWAYS_EXCLUDE_SUPPORT_SERVICES,
     CALC_CLOUDFRONT_URL,
     CALC_ESC_URL,
     CALC_MANIFEST_URL,
@@ -226,6 +227,9 @@ class CalcReviewAnalyzer:
         elif svc_code in ALWAYS_EXCLUDE_DT_SERVICES:
             excluded = monthly
             exc_type = 'data_transfer'
+        elif svc_code in ALWAYS_EXCLUDE_SUPPORT_SERVICES or 'support' in (svc_name or '').lower().split():
+            excluded = monthly
+            exc_type = 'support'
         else:
             excluded = dt_cost
             exc_type = 'data_transfer' if dt_cost > 0 else None

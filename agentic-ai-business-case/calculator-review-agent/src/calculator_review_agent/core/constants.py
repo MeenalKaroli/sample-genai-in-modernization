@@ -150,7 +150,13 @@ SERVICE_DISPLAY_NAMES = {
 # Services whose cost should always be excluded (data transfer, not MAP eligible)
 ALWAYS_EXCLUDE_DT_SERVICES = {
     'dataTransferVpc', 'networkAddressTranslationNatGatewayVpc',
-    'awsS3DataTransfer',
+    'awsS3DataTransfer', 'aWSDataTransfer', 'awsDataTransfer',
+}
+
+# AWS Support plans are not MAP eligible
+ALWAYS_EXCLUDE_SUPPORT_SERVICES = {
+    'AWSDeveloperSupport', 'AWSSupportBusiness', 'AWSSupportEnterprise', 'AWSEnterpriseOnRamp',
+    'awsSupportBusiness', 'awsSupportEnterprise', 'awsDeveloperSupport',
 }
 
 # ============================================================================

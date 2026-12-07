@@ -27,6 +27,8 @@ Present:
 - Modernization Index (% of qualified ARR in modern pathways)
 - Per-pathway breakdown: Move to AI, Cloud Native, Containers, Managed Analytics, Managed Databases, Modern DevOps, Non Modern
 - Optimization validation (% not optimized, threshold status)
+- A calculated "MAP funding eligibility" section (eligible vs not-eligible services with reasons) is appended to
+  your report automatically. Use the same MAP-qualified ARR figures and do not repeat that list.
 
 ## Tab 3: Service Completeness Analysis
 

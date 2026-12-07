@@ -7,6 +7,7 @@ Routes:
 The heavy work runs in an async self-invocation (event {"worker": true, ...}).
 """
 import base64
+import ast
 import json
 import logging
 import os
@@ -135,6 +136,66 @@ def _is_unpriced(url):
     return bool(raw) and not any(float(r.get("monthly_cost") or 0) for r in raw)
 
 
+EXC_REASON = {
+    "data_transfer": "Data transfer is excluded from MAP funding",
+    "glacier_deep_archive": "S3 Glacier Deep Archive is excluded from MAP funding",
+    "support": "AWS Support plans are excluded from MAP funding",
+}
+
+
+def _map_funding_section(url, analysis=None):
+    """Deterministic MAP eligibility split, read from the analyzer (same numbers as the review)."""
+    try:
+        raw = (analysis or CalcReviewAnalyzer().analyze_url(url)).get("raw_services") or []
+    except Exception as e:
+        logger.warning("map funding section failed: %s", e)
+        return ""
+    if not raw or not any(float(r.get("monthly_cost") or 0) for r in raw):
+        return ""
+    esc = lambda x: str(x or "").replace("|", "/").replace("\n", " ")
+    elig, inel = [], []
+    for r in raw:
+        m = float(r.get("monthly_cost") or 0)
+        exc = float(r.get("monthly_always_excluded") or 0)
+        q = float(r.get("map_qualified_mrr") if r.get("map_qualified_mrr") is not None else m - exc)
+        name = esc(r.get("description") or r.get("service_name"))[:70]
+        svc = esc(r.get("service_name") or r.get("service_code"))[:45]
+        reg = esc(r.get("region"))
+        if exc > 0.005:
+            t = "other"
+            try:
+                t = ast.literal_eval(r.get("exclusion_breakdown") or "{}").get("type") or "other"
+            except Exception:
+                pass
+            reason = EXC_REASON.get(t, "Not MAP eligible")
+            if q > 0.005:
+                reason += f" (only the excluded part; {q:,.2f}/month of this line is eligible)"
+            inel.append((exc, svc, name, reg, reason))
+        if q > 0.005:
+            elig.append((q, svc, name, reg))
+    tot_m = sum(float(r.get("monthly_cost") or 0) for r in raw)
+    tot_q = sum(x[0] for x in elig)
+    tot_x = sum(x[0] for x in inel)
+    out = ["", "", "---", "", "## MAP funding eligibility (calculated from the estimate)", "",
+           f"| | Monthly (USD) | Annual (USD) | Share |", "|---|---:|---:|---:|",
+           f"| Total estimate | {tot_m:,.2f} | {tot_m * 12:,.2f} | 100% |",
+           f"| **MAP eligible** | {tot_q:,.2f} | **{tot_q * 12:,.2f}** | {tot_q / tot_m:.1%} |",
+           f"| **Not eligible for MAP funding** | {tot_x:,.2f} | **{tot_x * 12:,.2f}** | {tot_x / tot_m:.1%} |", ""]
+    out += ["### Not eligible for MAP funding", ""]
+    if inel:
+        out += ["| Service | Line | Region | Excluded monthly | Excluded annual | Reason |", "|---|---|---|---:|---:|---|"]
+        out += [f"| {svc} | {n} | {reg} | {x:,.2f} | {x * 12:,.2f} | {why} |"
+                for x, svc, n, reg, why in sorted(inel, reverse=True)]
+    else:
+        out.append("No excluded services found in this estimate.")
+    out += ["", "_Also outside MAP funding, even when not shown in the calculator: AWS Marketplace purchases, AWS "
+            "Support, credits and taxes. Confirm the final eligible ARR with your AWS partner manager._", "",
+            f"### MAP eligible services ({len(elig)})", "",
+            "| Service | Line | Region | Eligible monthly | Eligible annual (ARR) |", "|---|---|---|---:|---:|"]
+    out += [f"| {svc} | {n} | {reg} | {q:,.2f} | {q * 12:,.2f} |" for q, svc, n, reg in sorted(elig, reverse=True)]
+    return "\n".join(out)
+
+
 def run_review(url):
     """Agent loop: model decides to call the analyzer tool, then writes the 3-tab report."""
     if _is_unpriced(url):
@@ -170,7 +231,7 @@ def run_review(url):
         text = "\n".join(b["text"] for b in msg["content"] if "text" in b).strip()
         if r.get("stopReason") == "max_tokens":
             text += "\n\n_(Report truncated: model output limit reached.)_"
-        return text or "_The model returned an empty response. Please try again._"
+        return (text or "_The model returned an empty response. Please try again._") + _map_funding_section(url)
     return "_Stopped: the model made too many tool calls._"
 
 
